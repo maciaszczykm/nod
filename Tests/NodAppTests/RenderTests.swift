@@ -40,8 +40,9 @@ struct RenderTests {
     }
   }
 
-  @Test func tabSizeStaysStable() async throws {
-    func check(_ model: AppModel, _ name: String, sharedRow: Bool = false) throws {
+  @Test func tabHeightFollowsVisibleContent() async throws {
+    @discardableResult
+    func check(_ model: AppModel, _ name: String, sharedRow: Bool = false) throws -> Int {
       func render(_ tab: PopoverTab) throws -> CGImage {
         let view = NodPopover(model: model, initialTab: tab)
         return try #require(ImageRenderer(content: view).cgImage)
@@ -53,19 +54,28 @@ struct RenderTests {
       let queue = try render(.queue)
       let history = try render(.history)
       #expect(queue.width == 418 && history.width == 418)
-      #expect(queue.height == history.height && queue.height <= 640, "Tab heights differ for \(name)")
-      // A stable outer size alone would miss content overflowing into the footer.
-      let footer = CGRect(x: 0, y: queue.height - 36, width: queue.width, height: 36)
-      let queueFooter = try region(queue, footer)
-      let historyFooter = try region(history, footer)
-      #expect(queueFooter == historyFooter, "Footer moved or was obscured for \(name)")
-      if sharedRow {
-        // With the status banner present, both tabs show the same latest decision here.
-        let row = CGRect(x: 24, y: 145, width: 370, height: 76)
-        let latest = try region(queue, row)
-        let first = try region(history, row)
-        #expect(latest == first)
+      #expect(queue.height <= 640 && history.height <= 640, "Popover too tall for \(name)")
+      // Compare from each tab's bottom edge so a taller list cannot obscure the footer.
+      func footer(_ image: CGImage) throws -> Data {
+        try region(image, CGRect(x: 0, y: image.height - 36, width: image.width, height: 36))
       }
+      let queueFooter = try footer(queue)
+      let historyFooter = try footer(history)
+      #expect(queueFooter == historyFooter, "Footer obscured for \(name)")
+      if sharedRow {
+        // A few antialiased pixels can differ when rendering at different heights.
+        let row = CGRect(x: 24, y: 94, width: 370, height: 72)
+        let latest = NSBitmapImageRep(cgImage: try #require(queue.cropping(to: row)))
+        let first = NSBitmapImageRep(cgImage: try #require(history.cropping(to: row)))
+        var differences = 0
+        for y in 0..<latest.pixelsHigh {
+          for x in 0..<latest.pixelsWide where latest.colorAt(x: x, y: y) != first.colorAt(x: x, y: y) {
+            differences += 1
+          }
+        }
+        #expect(differences < 20)
+      }
+      return queue.height - history.height
     }
     func denySelection(_ model: AppModel) async throws {
       model.deny()
@@ -73,10 +83,12 @@ struct RenderTests {
       try #require(!model.busy)
     }
 
-    try check(AppModel(demo: false), "empty")
+    let empty = try check(AppModel(demo: false), "empty")
+    #expect(empty == 0)
 
     let model = AppModel(demo: true)
-    try check(model, "pending only")
+    let pending = try check(model, "pending only")
+    #expect(pending > 0)
     model.toggle(model.queue.pending[0].id)
     try await denySelection(model)
     try #require(model.queue.history.count == 2)
@@ -84,14 +96,34 @@ struct RenderTests {
 
     model.toggleAll()
     try await denySelection(model)
-    try check(model, "recent", sharedRow: true)
+    let recent = try check(model, "recent", sharedRow: true)
+    #expect(recent < 0)
     for _ in 0..<7 { model.addDemo() }
     if model.queue.selected.count != model.queue.pending.count { model.toggleAll() }
     try await denySelection(model)
     try #require(model.queue.history.count == 10)
     try check(model, "scrolling history")
     model.clearHistory()
-    try check(model, "cleared")
+    let cleared = try check(model, "cleared")
+    #expect(cleared == 0)
+  }
+
+  @Test func twoCompletedPushesFitAboveFooterWithLongerHistory() async throws {
+    let model = AppModel(demo: true)
+    model.addDemo()
+    for review in model.queue.pending.suffix(2) { model.toggle(review.id) }
+    model.deny()
+    for _ in 0..<100 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
+    try #require(!model.busy)
+    model.toggleAll()
+    model.approve()
+    for _ in 0..<300 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
+    try #require(model.queue.pending.isEmpty && model.queue.history.count == 4)
+    for scheme in [ColorScheme.light, .dark] {
+      let panel = NodPopover(model: model).environment(\.colorScheme, scheme)
+      let image = try #require(ImageRenderer(content: panel).cgImage)
+      #expect((300...350).contains(image.height))
+    }
   }
 
   @Test func samplesUseFictionalData() throws {

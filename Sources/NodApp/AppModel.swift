@@ -32,7 +32,7 @@ final class AppModel: ObservableObject {
   private var listening: Task<Void, Never>?
   private var sampleIndex = 0
   var onReviewReady: (() -> Void)?
-  var visible = false {
+  @Published var visible = false {
     didSet { if visible { queue.sealSelection() } }
   }
 
@@ -254,7 +254,8 @@ final class AppModel: ObservableObject {
     report("Denying selected requests…")
     Task {
       for item in items { await complete(item, .denied) }
-      report("Denied \(items.count) request(s).", .warning)
+      let message = items.count == 1 ? "Denied 1 request." : "Denied \(items.count) requests."
+      report(queue.pending.isEmpty ? "" : message, .warning)
       denying = false
       busy = false
     }

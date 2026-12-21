@@ -56,25 +56,15 @@ struct NodPopover: View {
 
   private var visibleStatus: String? {
     let trimmed = model.status.trimmingCharacters(in: .whitespacesAndNewlines)
+    if model.statusTone == .success && pendingReviews.isEmpty { return nil }
     guard !model.busy, !trimmed.isEmpty, dismissedStatus != trimmed else {
       return nil
     }
     return trimmed
   }
 
-  private var headerSubtitle: String {
-    let sourceReviews = activeReviews + pendingReviews
-    let accounts = orderedUniqueAccounts(from: sourceReviews)
-    if accounts.count == 1, let only = accounts.first {
-      return "GitHub · \(formattedAccount(only))"
-    }
-    if accounts.count > 1 {
-      return "GitHub · \(accounts.count) accounts"
-    }
-    if let latest = model.queue.history.first?.review.account, !latest.isEmpty {
-      return "GitHub · \(formattedAccount(latest))"
-    }
-    return "GitHub pushes"
+  private var hasMultipleAccounts: Bool {
+    Set(selectedReviews.map { $0.account.lowercased() }).count > 1
   }
 
   private var queueMaxListHeight: CGFloat {
@@ -103,13 +93,15 @@ struct NodPopover: View {
         .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
       }
 
-      // Measure both tabs in the same pass. Changing their visibility must not
-      // change the intrinsic size that AppKit uses to anchor the popover.
-      ZStack(alignment: .top) {
-        tabPanel(.queue, centered: pendingReviews.isEmpty && model.queue.history.isEmpty && !model.busy) {
-          queueContent
-        }
-        tabPanel(.history, centered: model.queue.history.isEmpty) { historyContent }
+      if model.preparing > 0 && (!pendingReviews.isEmpty || model.busy || effectiveTab == .history) {
+        PreparingBanner(count: model.preparing, theme: theme, reduceMotion: reduceMotion)
+          .padding(.top, 10)
+      }
+
+      // Only the visible tab should contribute to the popover's preferred height.
+      switch effectiveTab {
+      case .queue: queueContent
+      case .history: historyContent
       }
 
       footerUtilityBar
@@ -119,8 +111,11 @@ struct NodPopover: View {
     .padding(.top, 14)
     .padding(.bottom, 12)
     .frame(width: 418)
-    .fixedSize(horizontal: false, vertical: true)
     .frame(maxHeight: 640, alignment: .top)
+    .fixedSize(horizontal: false, vertical: true)
+    .onReceive(model.$visible) { visible in
+      if !visible { confirmingDeny = false }
+    }
     .onChange(of: model.status) { _, newValue in
       let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
       if !trimmed.isEmpty && dismissedStatus != nil && dismissedStatus != trimmed {
@@ -157,26 +152,6 @@ struct NodPopover: View {
     }
   }
 
-  private func tabPanel<Content: View>(
-    _ tab: PopoverTab, centered: Bool, @ViewBuilder content: () -> Content
-  ) -> some View {
-    let active = effectiveTab == tab
-    return VStack(spacing: 0) {
-      if model.preparing > 0 && (!pendingReviews.isEmpty || model.busy || tab == .history) {
-        PreparingBanner(count: model.preparing, theme: theme, reduceMotion: reduceMotion)
-          .padding(.top, 10)
-      }
-      content()
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxHeight: .infinity, alignment: centered ? .center : .top)
-    }
-    .disabled(!active)
-    .allowsHitTesting(active)
-    .accessibilityHidden(!active)
-    .opacity(active ? 1 : 0)
-
-  }
-
   // MARK: - Header
 
   private var headerView: some View {
@@ -192,25 +167,24 @@ struct NodPopover: View {
 
         RiseMark(nodCount: model.nodCount)
           .foregroundStyle(.primary)
-          .frame(width: 38, height: 38)
+          .frame(width: 28, height: 26)
       }
-      .frame(width: 38, height: 38)
-      .padding(.leading, -3)
+      .frame(width: 28, height: 26)
+      .padding(.leading, -0.5)
       .accessibilityHidden(true)
 
-      VStack(alignment: .leading, spacing: 1.5) {
-        Text(model.demo ? "Nod · Demo" : "Nod")
-          .font(.system(size: 17.5, weight: .bold))
-          .tracking(-0.5)
-          .foregroundStyle(.primary)
+      Text("Nod")
+        .font(.system(size: 17, weight: .bold))
+        .tracking(-0.4)
 
-        Text(headerSubtitle)
-          .font(.system(size: 11.5, weight: .regular))
-          .foregroundStyle(theme.mutedText)
-          .lineLimit(1)
-          .truncationMode(.tail)
+      if model.demo {
+        Text("Demo")
+          .font(.system(size: 11, weight: .medium))
+          .foregroundStyle(theme.accentInk)
+          .padding(.horizontal, 7)
+          .padding(.vertical, 3)
+          .background(theme.accentInk.opacity(0.12), in: Capsule())
       }
-      .layoutPriority(1)
 
       Spacer(minLength: 8)
 
@@ -222,12 +196,13 @@ struct NodPopover: View {
       .background(theme.cardFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
       .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(theme.hairline))
       .disabled(model.busy)
+      .opacity(model.busy ? 0.6 : 1)
     }
   }
 
   private func tabButton(_ tab: PopoverTab, title: String, count: Int) -> some View {
     let selected = effectiveTab == tab
-    let shortcut: KeyboardShortcut? = selected ? nil : (tab == .queue ? .cancelAction : .init("h", modifiers: .command))
+    let shortcut: KeyboardShortcut? = selected ? nil : (tab == .queue ? .cancelAction : .init("2", modifiers: .command))
     return Button {
       guard !selected else { return }
       confirmingDeny = false
@@ -383,7 +358,7 @@ struct NodPopover: View {
             Image(systemName: "clock")
               .font(.system(size: 11, weight: .medium))
               .foregroundStyle(theme.accentInk)
-            Text("\(pushCount(remaining)) unselected will remain in the queue.")
+            Text("\(pushCount(remaining)) will stay in the queue.")
               .font(.system(size: 11.5))
               .foregroundStyle(theme.mutedText)
             Spacer(minLength: 0)
@@ -443,7 +418,7 @@ struct NodPopover: View {
             }
           }
           .buttonStyle(HoneyPrimaryButtonStyle(theme: theme, reduceMotion: reduceMotion))
-          .disabled(selectedReviews.isEmpty)
+          .disabled(selectedReviews.isEmpty || hasMultipleAccounts)
           .help("Approve selected pushes with Touch ID")
         }
 
@@ -473,6 +448,9 @@ struct NodPopover: View {
     let count = selectedReviews.count
     guard count > 0 else {
       return "Select a push to continue"
+    }
+    if hasMultipleAccounts {
+      return "Select pushes for one GitHub account to approve."
     }
     let totalCommits = selectedReviews.reduce(0) { $0 + max(1, $1.commits.count) }
     let selectionPrefix = count < pendingReviews.count ? "\(count) of \(pendingReviews.count) selected · " : ""
@@ -519,9 +497,12 @@ struct NodPopover: View {
         ProgressView().controlSize(.small)
       }
     } else if let latest = model.queue.history.first {
-      let batch = model.queue.history.prefix { $0.batchID == latest.batchID && $0.outcome == latest.outcome }
+      let batch = model.queue.history.prefix { $0.batchID == latest.batchID }
       let meta = OutcomeMeta(entry: latest)
-      let title = batch.count == 1 ? meta.headlineSingle : "\(batch.count) \(meta.headlinePlural)"
+      let title =
+        batch.allSatisfy { $0.outcome == latest.outcome }
+        ? (batch.count == 1 ? meta.headlineSingle : "\(batch.count) \(meta.headlinePlural)")
+        : "Latest results"
       decisionList(Array(batch), title: title, isHistory: false)
     } else {
       emptyMessage("All caught up", "No pending requests.") {
@@ -624,6 +605,7 @@ struct NodPopover: View {
             }
           }
           .buttonStyle(FooterUtilityButtonStyle(theme: theme, accented: true, reduceMotion: reduceMotion))
+          .disabled(pendingReviews.count >= 8)
           .help("Add a sample push request")
         }
 
@@ -643,6 +625,7 @@ struct NodPopover: View {
         .disabled(!model.canQuit)
         .help(model.canQuit ? "Quit Nod" : "Finish or cancel the current operation before quitting")
       }
+      .padding(.horizontal, -7)
     }
   }
 
@@ -705,6 +688,19 @@ private struct ReviewCardRow: View {
     review.base == nil
   }
 
+  private var accessibilitySummary: String {
+    var parts = [
+      review.request.repository, "\(review.request.branch) to origin/\(review.request.branch)",
+      formattedAccount(review.account), isNewBranch ? "New branch" : "Fast-forward",
+    ]
+    if case .history(let entry) = mode {
+      let meta = OutcomeMeta(entry: entry)
+      parts.append(meta.badgeTitle)
+      if let detail = meta.detail { parts.append(detail) }
+    }
+    return (parts + visibleCommits.map { "\(shortSHA($0.id)) \($0.subject)" }).joined(separator: ", ")
+  }
+
   private var rowBackground: Color {
     if isExpanded {
       return theme.expandedFill
@@ -741,7 +737,7 @@ private struct ReviewCardRow: View {
           .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(review.request.repository), \(review.request.branch) to origin/\(review.request.branch)")
+        .accessibilityLabel(accessibilitySummary)
         .accessibilityHint(isExpanded ? "Collapse full commit details" : "Expand full commit details")
       }
 
@@ -753,7 +749,8 @@ private struct ReviewCardRow: View {
           .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
       }
     }
-    .background(rowBackground)
+    // The list clips the outer corners. Interior edges meet the divider squarely.
+    .background { Rectangle().fill(rowBackground) }
     .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovering)
     .onHover { hovering in
       isHovering = hovering
@@ -1412,7 +1409,10 @@ private struct HoneyPrimaryButtonStyle: ButtonStyle {
         .background(
           RoundedRectangle(cornerRadius: 10, style: .continuous)
             .fill(theme.buttonGradient)
-            .brightness(isHovering && isEnabled ? 0.05 : 0)
+            .overlay {
+              RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.white.opacity(isHovering && isEnabled ? 0.12 : 0))
+            }
         )
         .overlay(
           RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -1523,7 +1523,10 @@ private struct DestructiveActionButtonStyle: ButtonStyle {
         .background(
           RoundedRectangle(cornerRadius: 10, style: .continuous)
             .fill(theme.badInk)
-            .brightness(isHovering && isEnabled ? 0.05 : 0)
+            .overlay {
+              RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.white.opacity(isHovering && isEnabled ? 0.12 : 0))
+            }
         )
         .opacity(isEnabled ? 1.0 : 0.42)
         .scaleEffect(!reduceMotion && configuration.isPressed && isEnabled ? 0.985 : 1.0)
@@ -1619,19 +1622,20 @@ private struct FooterUtilityButtonStyle: ButtonStyle {
     let accented: Bool
     let reduceMotion: Bool
 
+    @Environment(\.isEnabled) private var isEnabled
     @ViewState private var isHovering = false
 
     var body: some View {
       configuration.label
         .font(.system(size: 11.5, weight: .medium))
-        .foregroundStyle(accented ? theme.accentInk : (isHovering ? Color.primary : theme.mutedText))
+        .foregroundStyle(accented ? theme.accentInk : (isHovering && isEnabled ? Color.primary : theme.mutedText))
         .padding(.horizontal, 7)
         .padding(.vertical, 4)
         .background(
-          isHovering ? theme.controlFill : Color.clear,
+          isHovering && isEnabled ? theme.controlFill : Color.clear,
           in: RoundedRectangle(cornerRadius: 7, style: .continuous)
         )
-        .opacity(configuration.isPressed ? 0.7 : 1.0)
+        .opacity(isEnabled ? (configuration.isPressed ? 0.7 : 1.0) : 0.45)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHovering)
         .onHover { isHovering = $0 }
     }
@@ -1665,8 +1669,8 @@ private struct OutcomeMeta: Equatable {
     case .pushed:
       kind = .pushed
       badgeTitle = "Pushed"
-      headlineSingle = "1 push approved"
-      headlinePlural = "pushes approved"
+      headlineSingle = "1 push completed"
+      headlinePlural = "pushes completed"
       symbol = "checkmark.circle.fill"
       detail = nil
     case .denied:
@@ -1813,17 +1817,6 @@ private func formattedAccount(_ account: String) -> String {
   let trimmed = account.trimmingCharacters(in: .whitespacesAndNewlines)
   guard !trimmed.isEmpty else { return "Unknown account" }
   return trimmed.hasPrefix("@") ? trimmed : "@\(trimmed)"
-}
-
-private func orderedUniqueAccounts(from reviews: [Review]) -> [String] {
-  var seen = Set<String>()
-  var result: [String] = []
-  for review in reviews {
-    let trimmed = review.account.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
-    result.append(trimmed)
-  }
-  return result
 }
 
 // Select the SwiftUI property wrapper explicitly. The standalone Command Line
