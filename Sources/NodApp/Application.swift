@@ -93,9 +93,6 @@ final class Application: NSObject, NSApplicationDelegate, NSPopoverDelegate {
       button.target = self
       button.action = #selector(toggle)
     }
-    let controller = NSHostingController(rootView: NodPopover(model: model))
-    controller.sizingOptions = [.preferredContentSize, .intrinsicContentSize]
-    popover.contentViewController = controller
     popover.behavior = .transient
     popover.delegate = self
     popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -110,8 +107,9 @@ final class Application: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     model.$busy.sink { [weak self] busy in
       self?.popover.behavior = busy ? .applicationDefined : .transient
     }.store(in: &observations)
+    model.onReviewReady = { [weak self] in self?.showPopover(forNewRequest: true) }
     model.start()
-    if model.demo { toggle() }
+    if model.demo { showPopover(forNewRequest: true) }
     if Self.smokeTest {
       Task { @MainActor in
         try? await Task.sleep(for: .milliseconds(750))
@@ -145,7 +143,17 @@ final class Application: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
   @objc private func toggle() {
     if popover.isShown { popover.performClose(nil); return }
-    guard let button = item.button else { return }
+    showPopover()
+  }
+
+  private func showPopover(forNewRequest: Bool = false) {
+    guard !popover.isShown, let button = item.button else { return }
+    // A previous session may have ended on History or a denial confirmation.
+    if forNewRequest || popover.contentViewController == nil {
+      let controller = NSHostingController(rootView: NodPopover(model: model))
+      controller.sizingOptions = [.preferredContentSize, .intrinsicContentSize]
+      popover.contentViewController = controller
+    }
     model.visible = true
     NSApp.activate()
     popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)

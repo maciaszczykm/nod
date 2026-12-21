@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Open Queue automatically when a new push is ready for review and the popover is closed.
 - Keep tab labels, empty messages and recent decisions aligned when switching between Queue and History.
 - Show the local request source in expanded details and use outcome icons in History.
 - Review GitHub pushes from terminals and coding agents in the macOS menu bar.

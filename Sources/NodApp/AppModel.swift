@@ -31,6 +31,7 @@ final class AppModel: ObservableObject {
   private var inFlight: UUID?
   private var listening: Task<Void, Never>?
   private var sampleIndex = 0
+  var onReviewReady: (() -> Void)?
   var visible = false {
     didSet { if visible { queue.sealSelection() } }
   }
@@ -93,19 +94,25 @@ final class AppModel: ObservableObject {
         try await box.reply(ticket.id, .denied)
         return
       }
-      if visible || busy { queue.sealSelection() }
-      guard queue.enqueue(item) else {
+      guard enqueuePrepared(item, ticketID: ticket.id) else {
         await broker.discard(item)
         try await box.reply(ticket.id, .failed("That destination already has a pending request."))
         return
       }
-      tickets[item.id] = ticket.id
-      if !busy { report("") }
     } catch {
       let message = (error as? BrokerError)?.localizedDescription ?? "Cannot prepare this request."
       if !busy { report(message, .error) }
       try? await box.reply(ticket.id, .failed(message))
     }
+  }
+
+  func enqueuePrepared(_ item: Review, ticketID: UUID) -> Bool {
+    if visible || busy { queue.sealSelection() }
+    guard queue.enqueue(item) else { return false }
+    tickets[item.id] = ticketID
+    if !busy { report("") }
+    if !visible && !busy && !shuttingDown { onReviewReady?() }
+    return true
   }
 
   private func processCancellations(_ box: Inbox) async {

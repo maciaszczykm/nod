@@ -5,6 +5,44 @@ import Testing
 
 @MainActor
 struct AppTests {
+  @Test func newReviewsOpenOnlyAClosedPopover() throws {
+    let model = AppModel(demo: false)
+    let reviews = AppModel(demo: true).queue.pending
+    var openings = [Int]()
+    model.onReviewReady = { [weak model] in
+      guard let model else { return }
+      openings.append(model.queue.pending.count)
+      model.visible = true
+    }
+
+    try #require(model.enqueuePrepared(reviews[0], ticketID: UUID()))
+    try #require(model.enqueuePrepared(reviews[1], ticketID: UUID()))
+    #expect(openings == [1])
+    #expect(model.queue.selected == [reviews[0].id])
+    model.toggleAll()
+    model.visible = false
+    #expect(!model.enqueuePrepared(reviews[0], ticketID: UUID()))
+    #expect(openings == [1])
+    try #require(model.enqueuePrepared(reviews[2], ticketID: UUID()))
+    #expect(openings == [1, 3])
+    #expect(model.queue.selected == [reviews[0].id, reviews[1].id])
+    #expect(model.queue.active.isEmpty)
+  }
+
+  @Test func arrivalDuringApprovalLeavesBatchAlone() throws {
+    let model = AppModel(demo: true)
+    let samples = AppModel(demo: true)
+    samples.addDemo()
+    let next = try #require(samples.queue.pending.last)
+    model.onReviewReady = { Issue.record("Opened during approval") }
+    let original = model.queue.pending
+    model.approve()
+    defer { model.cancel() }
+    try #require(model.enqueuePrepared(next, ticketID: UUID()))
+    #expect(model.queue.active == original)
+    #expect(!model.queue.selected.contains(next.id))
+  }
+
   @Test func cancelThenApproveOnlyOriginalSelection() async throws {
     let model = AppModel(demo: true)
     model.visible = true

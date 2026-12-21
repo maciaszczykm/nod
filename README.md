@@ -49,8 +49,9 @@ read remote branches before presenting the request.
   <img src="assets/menubar.png" width="240" alt="Nod idle and with three requests in light and dark menu bars">
 </p>
 
-Open the menu bar item and choose Queue to review the account, repository, branch and
-outgoing commits. History shows your decisions for this session. The numbers beside
+When a new request is ready for review, Nod opens Queue automatically if the popover
+is closed. You can reopen it from the menu bar to review the account, repository, branch
+and outgoing commits. History shows your decisions for this session. The numbers beside
 each tab show how many requests it contains.
 Click a row for full commit IDs. New arrivals stay outside a selection you're reviewing.
 A batch needs one Touch ID confirmation and runs sequentially. A failure stops the batch.
