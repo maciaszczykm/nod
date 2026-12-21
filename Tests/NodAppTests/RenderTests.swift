@@ -5,6 +5,27 @@ import SwiftUI
 import Testing
 @testable import NodApp
 
+/// Counts visible differences. Antialiasing can vary slightly with the panel height and display.
+func changedPixels(_ left: CGImage, _ right: CGImage) throws -> Int {
+  func bytes(_ image: CGImage) throws -> [UInt8] {
+    var data = [UInt8](repeating: 0, count: image.width * image.height * 4)
+    try data.withUnsafeMutableBytes { buffer in
+      let context = try #require(
+        CGContext(
+          data: buffer.baseAddress, width: image.width, height: image.height, bitsPerComponent: 8,
+          bytesPerRow: image.width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+      context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+    }
+    return data
+  }
+  try #require(left.width == right.width && left.height == right.height)
+  let (first, second) = (try bytes(left), try bytes(right))
+  return stride(from: 0, to: first.count, by: 4).count { pixel in
+    (pixel..<(pixel + 4)).contains { abs(Int(first[$0]) - Int(second[$0])) > 16 }
+  }
+}
+
 @MainActor
 struct RenderTests {
   @Test func emptyStateTextStaysAligned() throws {
@@ -49,19 +70,16 @@ struct RenderTests {
         let view = NodPopover(model: model, initialTab: tab)
         return try #require(ImageRenderer(content: view).cgImage)
       }
-      func region(_ image: CGImage, _ rect: CGRect) throws -> Data {
-        let crop = try #require(image.cropping(to: rect))
-        return try #require(NSBitmapImageRep(cgImage: crop).representation(using: .png, properties: [:]))
-      }
       let queue = try render(.queue)
       let history = try render(.history)
       #expect(queue.width == 600 && history.width == 600)
       #expect(queue.height <= 640 && history.height <= 640, "Popover too tall for \(name)")
       // Quit stays pinned at the bottom of the rail across tabs.
-      func quitIcon(_ image: CGImage) throws -> Data {
-        try region(image, CGRect(x: 8, y: image.height - 42, width: 35, height: 34))
+      func quitIcon(_ image: CGImage) throws -> CGImage {
+        try #require(image.cropping(to: CGRect(x: 8, y: image.height - 42, width: 35, height: 34)))
       }
-      #expect(try quitIcon(queue) == quitIcon(history), "Quit obscured for \(name)")
+      let moved = try changedPixels(quitIcon(queue), quitIcon(history))
+      #expect(moved < 20, "Quit obscured for \(name), \(moved) pixels differ")
       if sharedRow {
         // A few antialiased pixels can differ when rendering at different heights.
         let row = CGRect(x: 66, y: 45, width: 510, height: 72)
