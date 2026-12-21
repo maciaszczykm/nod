@@ -1,0 +1,104 @@
+# Nod
+
+[![CI](https://github.com/maciaszczykm/nod/actions/workflows/ci.yml/badge.svg)](https://github.com/maciaszczykm/nod/actions/workflows/ci.yml)
+
+Review GitHub pushes in the macOS menu bar. A terminal or coding agent submits a snapshot.
+Choose one or more requests, check the commits, then approve the selection with Touch ID.
+
+<p align="center">
+  <img src="assets/demo.png" width="418" alt="Nod reviewing three fictional requests and approving two of them">
+</p>
+
+## Try it locally
+
+Use macOS 14 or later and Apple’s Command Line Tools with Swift 6, Git and Python 3.
+The package has no third-party dependencies. Build from a trusted checkout.
+
+```sh
+./build.sh .build/app
+open -n .build/app/Nod.app --args --demo
+```
+
+The demo uses fictional requests. It never opens the inbox, connects to GitHub or asks for a fingerprint.
+Try deselecting a request, approving the rest and opening History. Quit the demo before starting a live session.
+
+## Use it
+
+Live approvals require Touch ID, a previously trusted GitHub host key and the default Ed25519
+SSH identity available through the SSH agent or macOS Keychain. Nod uses the system OpenSSH
+client with custom host aliases disabled. Start Nod outside the sandbox submitting requests.
+
+```sh
+open .build/app/Nod.app
+```
+
+Run the following commands in the clean Git checkout you want to push. The command is
+available as `bin/nod` in the source tree and as `Nod.app/Contents/Resources/nod` in a build.
+Use its full path if it isn't on your PATH.
+
+```sh
+nod check
+nod push
+```
+
+`check` prints the commit and effective destination locally. `push` sends the snapshot to
+Nod on this Mac and waits for the result. The app contacts GitHub to verify the account and
+read remote branches before presenting the request.
+
+<p align="center">
+  <img src="assets/menubar.png" width="240" alt="Nod idle and with three requests in light and dark menu bars">
+</p>
+
+Open the menu bar item to review the account, repository, branch and outgoing commits.
+Click a row for full commit IDs. New arrivals stay outside a selection you're reviewing.
+A batch needs one Touch ID confirmation and runs sequentially. A failure stops the batch.
+Earlier successful pushes remain on GitHub. History lasts until you quit or clear it.
+
+## Supported pushes
+
+- One effective origin push URL of the form `git@github.com:owner/repository.git`. The suffix
+  is optional. Git's `pushInsteadOf` may rewrite an HTTPS fetch URL to that form.
+- A clean worktree on a named branch, with the same branch name at the destination.
+  Only new branches and fast-forward updates are supported.
+- A full SHA-1 history bundle of up to 128 MiB, up to 100 outgoing commits and eight pending
+  reviews. A new branch may show older commits if other branch tips are missing locally.
+- One local user on one Mac. The sandbox needs permission to run the client and read and
+  write the Nod inbox. See [Security](SECURITY.md) for what the sandbox must protect.
+
+## Command line
+
+| Command | Effect |
+| --- | --- |
+| `nod check` | Check the local snapshot without asking for approval or using the network |
+| `nod push [--timeout 600]` | Wait up to the specified number of seconds after submission, 300 by default |
+| `nod shell-init` | Print completion definitions for zsh after `compinit` |
+| `nod --version` | Print the app version |
+
+The client exits with 0 for success, 1 for failure, 2 for denial or 3 for an unknown result.
+Interrupting it requests cancellation. A push in progress may still finish.
+For an unknown result, check the remote branch and open pull requests before considering
+a new request. Nod never retries a push.
+
+## Working on Nod
+
+Run `just` for the full list. The recipes use a separate copy in `.build/app`.
+
+| Recipe | Effect |
+| --- | --- |
+| `just build` / `just run` | Build or open the live app |
+| `just preview` / `just smoke` | Run the demo or a self-closing check with a headless fallback |
+| `just test` | Run Swift and Python tests against local fixtures |
+| `just format` / `just lint` | Apply or check the Swift style |
+| `just security` | Run local security checks and any installed scanners |
+| `just snapshot panel.png --light` | Render the sample queue, optionally with `--partial` or `--waiting` |
+| `just assets` | Render the screenshot, animation, menu bar and social image with fictional data |
+| `just notes` / `just check-notes` | Read or validate [release notes](CHANGELOG.md) |
+| `just release 1.2.3` | Prepare a local universal zip and Homebrew cask after updating the version and notes |
+
+A version tag triggers the release workflow. The cask is a separate release asset for review
+before adding it to a tap. Builds are signed ad hoc and are not notarized. macOS may block a
+downloaded build. Building locally is supported.
+
+## License
+
+[MIT](LICENSE). Nod is independent of GitHub.

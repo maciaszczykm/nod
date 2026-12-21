@@ -1,0 +1,300 @@
+#!/usr/bin/python3 -I
+"""Queue an immutable local Git snapshot for the Nod macOS menu bar app."""
+
+import argparse
+import contextlib
+import json
+import math
+import os
+from pathlib import Path
+import plistlib
+import re
+import signal
+import stat
+import subprocess
+import sys
+import time
+import uuid
+
+MAX_BUNDLE = 128 * 1024 * 1024
+EXIT_CODES = {"pushed": 0, "failed": 1, "denied": 2, "unknown": 3}
+SPOOL = "/private/tmp/nod-" + str(os.getuid())
+NEW_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+class Refused(Exception):
+    """No request was submitted."""
+
+
+class Uncertain(Exception):
+    """The broker may have processed this request."""
+
+
+def git_command(*args):
+    # Honor the normal user Git configuration (especially pushInsteadOf), but
+    # never pass tokens, credential sockets, or repository overrides to Git.
+    env = {k: os.environ[k] for k in ("HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_NOSYSTEM")
+           if k in os.environ}
+    env.update(PATH="/usr/bin:/bin", LC_ALL="C", GIT_OPTIONAL_LOCKS="0",
+               GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1",
+               GIT_NO_REPLACE_OBJECTS="1", GIT_ALLOW_PROTOCOL="")
+    return subprocess.Popen(
+        ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+         "-c", "credential.helper=", "-c", "gc.auto=0", *args],
+        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+
+def git(*args):
+    with git_command(*args) as process:
+        output = process.stdout.read()
+        if process.wait():
+            raise Refused("Git could not read " + args[0] + " in this worktree.")
+        return output
+
+
+def snapshot():
+    # Do not silently substitute the normal repository or configuration for
+    # a caller's overrides when calculating the effective push destination.
+    if any(key in os.environ for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR",
+                                        "GIT_INDEX_FILE", "GIT_CONFIG", "GIT_CONFIG_GLOBAL",
+                                        "GIT_CONFIG_SYSTEM", "GIT_CONFIG_PARAMETERS")):
+        raise Refused("Nod requires the worktree's normal Git configuration.")
+    # Some tools disable commit signing via GIT_CONFIG_COUNT.
+    # Signing preferences don't affect review. Drop them without reading values.
+    count = os.environ.get("GIT_CONFIG_COUNT", "0")
+    if not re.fullmatch(r"[0-9]{1,2}", count) or any(
+        os.environ.get(f"GIT_CONFIG_KEY_{i}", "").lower() not in ("commit.gpgsign", "tag.gpgsign")
+        for i in range(int(count))
+    ):
+        raise Refused("Unexpected Git configuration override in the environment.")
+    if git("rev-parse", "--is-inside-work-tree") != b"true\n":
+        raise Refused("Run nod push inside a Git worktree.")
+    if git("rev-parse", "--is-shallow-repository") != b"false\n":
+        raise Refused("Nod requires a full, non-shallow clone.")
+    if git("status", "--porcelain=v1", "-z", "--untracked-files=normal",
+           "--ignore-submodules=none"):
+        raise Refused("The worktree must be clean, including untracked files.")
+    ref = re.fullmatch(rb"refs/heads/([A-Za-z0-9][A-Za-z0-9._/-]{0,199})\n",
+                       git("symbolic-ref", "--quiet", "HEAD"))
+    if not ref or ref[1] == b"HEAD":
+        raise Refused("Nod needs an attached, supported branch.")
+    branch = ref[1].decode("ascii")
+    git("check-ref-format", "refs/heads/" + branch)
+    sha = git("rev-parse", "--verify", "HEAD^{commit}")
+    if not re.fullmatch(rb"[0-9a-f]{40}\n", sha):
+        raise Refused("Nod requires a SHA-1 repository.")
+    urls = git("remote", "get-url", "--push", "--all", "origin")
+    # Git's pushInsteadOf rewrite preserves the optional clone URL suffix.
+    # Consume at most one literal .git, then validate the canonical name.
+    remote = re.fullmatch(rb"git@github\.com:([A-Za-z0-9][A-Za-z0-9-]{0,38})/"
+                          rb"([A-Za-z0-9_.-]{1,100}?)(?:\.git)?\n", urls)
+    if (not remote or remote[1].endswith(b"-") or remote[2] in (b".", b"..")
+            or remote[2].lower().endswith(b".git")):
+        raise Refused("Expected exactly one origin push URL like git@github.com:owner/repo[.git].")
+    return {"repository": (remote[1] + b"/" + remote[2]).decode("ascii"),
+            "branch": branch, "head": sha[:40].decode("ascii")}
+
+
+def write_bundle(output, head):
+    # Stream to a private, already opened file. Bound both disk and memory use.
+    size = 0
+    with git_command("bundle", "create", "-", "HEAD") as process:
+        try:
+            while True:
+                block = process.stdout.read(256 * 1024)
+                if not block:
+                    break
+                size += len(block)
+                if size > MAX_BUNDLE:
+                    raise Refused("The full Git bundle exceeds the 128 MiB limit.")
+                output.write(block)
+            if process.wait() or not size:
+                raise Refused("Unable to create a complete Git bundle for HEAD.")
+        finally:
+            if process.poll() is None:
+                process.kill()
+    output.seek(0)
+    # SHA-1 Git defaults to bundle v2. A v3 SHA-1 bundle also has one
+    # object-format capability. Reject prerequisite lines and extra refs.
+    if output.readline(64) not in (b"# v2 git bundle\n", b"# v3 git bundle\n"):
+        raise Refused("Unexpected Git bundle header.")
+    ref = output.readline(128)
+    if ref == b"@object-format=sha1\n":
+        ref = output.readline(128)
+    if ref != (head + " HEAD\n").encode() or output.readline(2) != b"\n":
+        raise Refused("The Git bundle does not match the reviewed HEAD.")
+
+
+def regular(fd):
+    info = os.fstat(fd)
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_nlink != 1 or info.st_mode & 0o022):
+        raise ValueError("Unexpected broker file.")
+    return info
+
+
+def ready(root):
+    try:
+        fd = os.open("ready", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+        try:
+            if not 0 <= time.time() - regular(fd).st_mtime <= 20:
+                raise ValueError("Stale broker heartbeat.")
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        raise Refused("Nod is not ready. Start the Nod menu bar app first.") from None
+
+
+def stage(root, request_id):
+    staging = folder = None
+    try:
+        ready(root)
+        review = snapshot()
+        # Do not expose the result/cancel name until the request is complete.
+        staging = "." + str(uuid.uuid4()) + ".partial"
+        os.mkdir(staging, 0o700, dir_fd=root)
+        folder = os.open(staging, DIRECTORY, dir_fd=root)
+        fd = os.open("request.json", NEW_FILE, 0o600, dir_fd=folder)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(json.dumps(review).encode())
+        fd = os.open("bundle.git", os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600, dir_fd=folder)
+        with os.fdopen(fd, "w+b") as stream:
+            write_bundle(stream, review["head"])
+        if snapshot() != review:
+            raise Refused("The branch, HEAD, or destination changed while preparing the request.")
+        ready(root)
+        os.rename(staging, request_id + ".request", src_dir_fd=root, dst_dir_fd=root)
+    except BaseException as exc:
+        # A signal immediately after rename must not delete an already
+        # submitted request. Never traverse a replacement directory.
+        if folder is not None:
+            original = os.stat(staging, dir_fd=root, follow_symlinks=False)
+            if not os.path.samestat(original, os.fstat(folder)):
+                raise Uncertain("The request directory was replaced.") from exc
+            for name in ("request.json", "bundle.git"):
+                with contextlib.suppress(OSError):
+                    os.unlink(name, dir_fd=folder)
+        if staging is not None and not isinstance(exc, FileExistsError):
+            with contextlib.suppress(OSError):
+                os.rmdir(staging, dir_fd=root)
+        if isinstance(exc, (KeyboardInterrupt, OSError)):
+            raise Refused("The snapshot could not be submitted to Nod.") from exc
+        raise
+    finally:
+        if folder is not None:
+            os.close(folder)
+
+
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate broker result fields.")
+    return fields
+
+
+def read_result(root, request_id):
+    name = request_id + ".result"
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        regular(fd)
+        data = stream.read(4097)
+    if len(data) > 4096:
+        raise ValueError("Oversized result.")
+    result = json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
+    if (not isinstance(result, dict) or set(result) != {"status", "message"}
+            or not isinstance(result["status"], str) or result["status"] not in EXIT_CODES
+            or not isinstance(result["message"], str)):
+        raise ValueError("Malformed result.")
+    with contextlib.suppress(OSError):
+        os.unlink(name, dir_fd=root)
+    return result["status"], "".join(c if c.isprintable() else " " for c in result["message"])
+
+
+def push(timeout, spool=SPOOL):
+    try:
+        request_id = str(uuid.uuid4())
+        root = os.open(spool, DIRECTORY)
+    except (OSError, KeyboardInterrupt):
+        raise Refused("Cannot open the Nod inbox. Start Nod and check sandbox access.") from None
+    try:
+        try:
+            info = os.fstat(root)
+        except (OSError, KeyboardInterrupt):
+            raise Refused("Could not verify the Nod inbox.") from None
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise Refused("Unsafe Nod inbox owner or permissions.")
+        try:
+            stage(root, request_id)
+            deadline = time.monotonic() + timeout
+            if sys.stderr.isatty():
+                print("Waiting for approval in Nod…", file=sys.stderr)
+            while True:
+                result = read_result(root, request_id)
+                if result:
+                    return result
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                time.sleep(min(remaining, 0.2))
+        except (KeyboardInterrupt, Uncertain, ValueError, RecursionError, OSError) as exc:
+            with contextlib.suppress(OSError):
+                os.close(os.open(request_id + ".cancel", NEW_FILE, 0o600, dir_fd=root))
+            raise Uncertain("No verified result. Check the remote branch and open PRs before any retry.") from exc
+    finally:
+        os.close(root)
+
+
+def interrupted(signum, frame):
+    raise KeyboardInterrupt
+
+
+def version():
+    location = Path(__file__).resolve().parents[1]
+    with (location / "Info.plist").open("rb") as source:
+        return plistlib.load(source)["CFBundleShortVersionString"]
+
+
+def main():
+    if sys.argv[1:] == ["--version"]:
+        print("nod " + version())
+        return 0
+    if sys.argv[1:] == ["shell-init"]:
+        print("_nod() { _arguments '1:command:(check push shell-init)' '--timeout[seconds to wait]:seconds:' '--version[print version]' }")
+        print("compdef _nod nod")
+        return 0
+    parser = argparse.ArgumentParser(description=__doc__, epilog="Use nod --version or nod shell-init for zsh completion.")
+    parser.add_argument("command", choices=["check", "push"],
+                        help="check the local snapshot offline, or submit it for review")
+    parser.add_argument("--timeout", type=float, default=300, metavar="SECONDS",
+                        help="wait for a reviewer for this long after submission (default 300)")
+    args = parser.parse_args()
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("--timeout must be positive and finite")
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, interrupted)
+    try:
+        if args.command == "check":
+            review = snapshot()
+            print("nod: local snapshot — {repository}  {branch} → origin/{branch}  {head}".format(**review))
+            return 0
+        status, message = push(args.timeout)
+    except Refused as exc:
+        status, message = "failed", str(exc)
+    except Uncertain as exc:
+        status, message = "unknown", str(exc)
+    except (KeyboardInterrupt, OSError):
+        if args.command == "check":
+            status, message = "failed", "Local check interrupted."
+        else:
+            status, message = "unknown", "Check the remote branch and open PRs before any retry."
+    print("nod: " + status + " — " + message, file=sys.stdout if status == "pushed" else sys.stderr)
+    return EXIT_CODES[status]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

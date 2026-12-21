@@ -1,0 +1,21 @@
+cask "nod" do
+  version "@VERSION@"
+  sha256 "@SHA256@"
+
+  url "https://github.com/maciaszczykm/nod/releases/download/v#{version}/Nod-#{version}.zip"
+  name "Nod"
+  desc "Menu bar reviewer for GitHub pushes"
+  homepage "https://github.com/maciaszczykm/nod"
+
+  depends_on macos: :sonoma
+
+  app "Nod.app"
+  binary "#{appdir}/Nod.app/Contents/Resources/nod"
+
+  uninstall quit: "io.github.maciaszczykm.nod"
+
+  caveats <<~EOS
+    Nod is signed ad hoc and has not been notarized. macOS may block the download.
+    See #{homepage} for instructions to build from source.
+  EOS
+end

@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  HOMEBREW_NO_ENV_HINTS: "1"
+
+jobs:
+  check:
+    name: Lint, test and build
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The tests need Swift 6, and the style check should use the same formatter as at home,
+      # so take the newest released Xcode the runner has, not its default.
+      - name: Select the newest Xcode
+        run: |
+          xcode=$(printf '%s\n' /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)
+          sudo xcode-select -s "$xcode"
+          swift --version
+
+      - name: Install just
+        run: brew install just
+
+      - name: Check the code style
+        run: just lint
+
+      - name: Run the tests
+        run: just test
+
+      - name: Build the app
+        run: just build
+
+      - name: Check the built app
+        shell: bash
+        run: |
+          app=.build/app/Nod.app
+          codesign --verify "$app"
+          "$app/Contents/Resources/nod" shell-init | grep -F _nod >/dev/null
+          "$app/Contents/Resources/nod" --version
+          "$app/Contents/MacOS/Nod" --snapshot "$RUNNER_TEMP/nod.png" --sample
+          test -s "$RUNNER_TEMP/nod.png"
+
+  # Every release's notes come from CHANGELOG.md, so a version that was tagged must keep its
+  # section there, and no published release may be left without notes.
+  notes:
+    name: Release notes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Check that every version has notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./notes.sh --check

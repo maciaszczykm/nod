@@ -1,0 +1,37 @@
+name: Security
+
+# scripts/security.sh with every scanner it knows: on changes to main, on pull requests, and
+# weekly, since the scanners learn of new problems when nothing here has changed.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Security check
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install the scanners
+        env:
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_ENV_HINTS: "1"
+        run: brew install gitleaks actionlint zizmor
+
+      - name: Check
+        run: scripts/security.sh --strict

@@ -1,0 +1,9 @@
+# The package has no dependencies; the workflows' actions are the only thing to keep current.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
