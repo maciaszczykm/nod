@@ -74,7 +74,7 @@ struct NodPopover: View {
     if let latest = model.queue.history.first?.review.account, !latest.isEmpty {
       return "GitHub · \(formattedAccount(latest))"
     }
-    return "GitHub · This Mac"
+    return "GitHub pushes"
   }
 
   private var queueMaxListHeight: CGFloat {
@@ -106,7 +106,9 @@ struct NodPopover: View {
       // Measure both tabs in the same pass. Changing their visibility must not
       // change the intrinsic size that AppKit uses to anchor the popover.
       ZStack(alignment: .top) {
-        tabPanel(.queue, centered: pendingReviews.isEmpty && !model.busy) { queueContent }
+        tabPanel(.queue, centered: pendingReviews.isEmpty && model.queue.history.isEmpty && !model.busy) {
+          queueContent
+        }
         tabPanel(.history, centered: model.queue.history.isEmpty) { historyContent }
       }
 
@@ -172,7 +174,7 @@ struct NodPopover: View {
     .allowsHitTesting(active)
     .accessibilityHidden(!active)
     .opacity(active ? 1 : 0)
-    .animation(reduceMotion ? nil : .easeInOut(duration: 0.14), value: active)
+
   }
 
   // MARK: - Header
@@ -212,44 +214,43 @@ struct NodPopover: View {
 
       Spacer(minLength: 8)
 
-      Button {
-        confirmingDeny = false
-        activeTab = effectiveTab == .history ? .queue : .history
-      } label: {
-        // Keep the entire hit target under the pointer when the label changes.
-        ZStack {
-          HStack(spacing: 5) {
-            Image(systemName: "arrow.triangle.branch")
-              .font(.system(size: 11.5, weight: .semibold))
-            Text(pendingReviews.isEmpty ? "Queue" : "Queue (\(pendingReviews.count))")
-              .monospacedDigit()
-          }
-          .opacity(effectiveTab == .history ? 1 : 0)
-          .accessibilityHidden(effectiveTab != .history)
+      HStack(spacing: 2) {
+        tabButton(.queue, title: "Queue", count: pendingReviews.count)
+        tabButton(.history, title: "History", count: model.queue.history.count)
+      }
+      .padding(3)
+      .background(theme.cardFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+      .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(theme.hairline))
+      .disabled(model.busy)
+    }
+  }
 
-          HStack(spacing: 5) {
-            Image(systemName: "clock.arrow.circlepath")
-              .font(.system(size: 11.5, weight: .semibold))
-            Text("History")
-            if !model.queue.history.isEmpty {
-              Text("\(model.queue.history.count)")
-                .font(.system(size: 10.5, weight: .semibold))
-                .monospacedDigit()
-                .foregroundStyle(theme.mutedText)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 1)
-                .background(theme.controlFill, in: Capsule())
-            }
-          }
-          .opacity(effectiveTab == .queue ? 1 : 0)
-          .accessibilityHidden(effectiveTab != .queue)
+  private func tabButton(_ tab: PopoverTab, title: String, count: Int) -> some View {
+    let selected = effectiveTab == tab
+    let shortcut: KeyboardShortcut? = selected ? nil : (tab == .queue ? .cancelAction : .init("h", modifiers: .command))
+    return Button {
+      guard !selected else { return }
+      confirmingDeny = false
+      activeTab = tab
+    } label: {
+      HStack(spacing: 5) {
+        Text(title)
+        if count > 0 {
+          Text("\(count)").monospacedDigit().font(.system(size: 11, weight: .semibold))
         }
       }
-      .buttonStyle(QuietPillButtonStyle(theme: theme, reduceMotion: reduceMotion))
-      .disabled(model.busy)
-      .keyboardShortcut(effectiveTab == .history ? .cancelAction : .init("h", modifiers: .command))
-      .help(effectiveTab == .history ? "Return to pending queue" : "View session history")
+      .font(.system(size: 12, weight: .medium))
+      .foregroundStyle(selected ? theme.accentInk : theme.subText)
+      .frame(width: 80, height: 24)
+      .background(
+        selected ? theme.accentInk.opacity(0.13) : Color.clear,
+        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+      )
+      .contentShape(Rectangle())
     }
+    .buttonStyle(.plain)
+    .keyboardShortcut(shortcut)
+    .accessibilityAddTraits(selected ? .isSelected : [])
   }
 
   // MARK: - Queue Tab
@@ -318,7 +319,6 @@ struct NodPopover: View {
       }
     } else {
       emptyQueueContent
-        .padding(.top, 10)
     }
   }
 
@@ -336,22 +336,10 @@ struct NodPopover: View {
           .tracking(-0.35)
           .foregroundStyle(.primary)
       } else {
-        HStack(spacing: 7) {
-          Text("Pending pushes")
-            .font(.system(size: 15, weight: .semibold))
-            .tracking(-0.35)
-            .foregroundStyle(.primary)
-
-          Text("\(pendingReviews.count)")
-            .font(.system(size: 11, weight: .semibold))
-            .monospacedDigit()
-            .contentTransition(.numericText())
-            .foregroundStyle(theme.accentInk)
-            .padding(.horizontal, 6.5)
-            .padding(.vertical, 2)
-            .background(theme.accentInk.opacity(0.13), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .animation(reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.72), value: pendingReviews.count)
-        }
+        Text("Pending pushes")
+          .font(.system(size: 15, weight: .semibold))
+          .tracking(-0.35)
+          .foregroundStyle(.primary)
       }
 
       Spacer(minLength: 8)
@@ -501,203 +489,116 @@ struct NodPopover: View {
     return "\(selectionPrefix)\(commitCount(totalCommits)) · \(modeText)"
   }
 
-  // MARK: - Empty Queue
+  // MARK: - Empty Queue and History
+
+  // Share the icon box, baselines and padding so swapping text cannot move either line.
+  private func emptyMessage<Icon: View>(_ title: String, _ detail: String, @ViewBuilder icon: () -> Icon) -> some View {
+    VStack(spacing: 10) {
+      icon().frame(width: 48, height: 48)
+      VStack(spacing: 4) {
+        Text(title)
+          .font(.system(size: 18, weight: .semibold))
+          .tracking(-0.45)
+          .foregroundStyle(.primary)
+        Text(detail)
+          .font(.system(size: 12.5))
+          .foregroundStyle(theme.mutedText)
+      }
+    }
+    .frame(maxWidth: .infinity)
+    .padding(.vertical, 22)
+  }
 
   @ViewBuilder
   private var emptyQueueContent: some View {
     if model.preparing > 0 {
-      VStack(spacing: 10) {
-        ZStack {
-          Circle()
-            .fill(theme.accentInk.opacity(0.11))
-            .frame(width: 48, height: 48)
-          Circle()
-            .strokeBorder(theme.accentInk.opacity(0.6), lineWidth: 1)
-            .frame(width: 48, height: 48)
-          ProgressView()
-            .controlSize(.small)
-        }
-
-        VStack(spacing: 4) {
-          Text(model.preparing == 1 ? "Preparing push request…" : "Preparing \(model.preparing) push requests…")
-            .font(.system(size: 17, weight: .semibold))
-            .tracking(-0.4)
-            .foregroundStyle(.primary)
-
-          Text("Inspecting commits on This Mac.")
-            .font(.system(size: 12.5))
-            .foregroundStyle(theme.mutedText)
-        }
+      emptyMessage(
+        model.preparing == 1 ? "Preparing push request…" : "Preparing \(model.preparing) push requests…",
+        "Inspecting outgoing commits."
+      ) {
+        ProgressView().controlSize(.small)
       }
-      .frame(maxWidth: .infinity)
-      .padding(.vertical, 20)
+    } else if let latest = model.queue.history.first {
+      let batch = model.queue.history.prefix { $0.batchID == latest.batchID && $0.outcome == latest.outcome }
+      let meta = OutcomeMeta(entry: latest)
+      let title = batch.count == 1 ? meta.headlineSingle : "\(batch.count) \(meta.headlinePlural)"
+      decisionList(Array(batch), title: title, isHistory: false)
     } else {
-      let recentBatch = latestHistoryBatch
-      let latestMeta = recentBatch.first.map(OutcomeMeta.init(entry:))
-
-      VStack(spacing: 12) {
-        EmptyStateSeal(
-          kind: latestMeta?.kind,
-          theme: theme,
-          reduceMotion: reduceMotion
-        )
-
-        VStack(spacing: 4) {
-          Text(emptyHeadline(for: recentBatch, meta: latestMeta))
-            .font(.system(size: 18, weight: .semibold))
-            .tracking(-0.45)
-            .foregroundStyle(.primary)
-
-          Text("No pending requests.")
-            .font(.system(size: 12.5))
-            .foregroundStyle(theme.mutedText)
-        }
-
-        if !recentBatch.isEmpty {
-          AdaptiveScrollView(maxHeight: 230) {
-            VStack(spacing: 0) {
-              ForEach(Array(recentBatch.enumerated()), id: \.element.id) { index, entry in
-                if index > 0 {
-                  Rectangle()
-                    .fill(theme.hairline)
-                    .frame(height: 1)
-                }
-                ReviewCardRow(
-                  review: entry.review,
-                  mode: .history(entry: entry),
-                  isExpanded: expandedHistoryIDs.contains(entry.id),
-                  theme: theme,
-                  reduceMotion: reduceMotion,
-                  onToggleExpand: {
-                    toggleExpanded(entry.id, in: &expandedHistoryIDs)
-                  }
-                )
-              }
-            }
-          }
-          .background(theme.cardFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-          .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-              .strokeBorder(theme.hairline, lineWidth: 1)
-          )
-          .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-          .padding(.top, 2)
-        }
+      emptyMessage("All caught up", "No pending requests.") {
+        EmptyStateSeal(history: false, theme: theme, reduceMotion: reduceMotion)
       }
-      .frame(maxWidth: .infinity)
-      .padding(.top, 12)
-      .padding(.bottom, recentBatch.isEmpty ? 10 : 2)
     }
   }
 
-  private var latestHistoryBatch: [HistoryEntry] {
-    guard let first = model.queue.history.first else { return [] }
-    return Array(model.queue.history.prefix { $0.batchID == first.batchID && $0.outcome == first.outcome })
-  }
-
-  private func emptyHeadline(for batch: [HistoryEntry], meta: OutcomeMeta?) -> String {
-    guard let meta, !batch.isEmpty else {
-      return "All caught up"
-    }
-    if batch.count == 1 {
-      return meta.headlineSingle
-    }
-    return "\(batch.count) \(meta.headlinePlural)"
-  }
-
-  // MARK: - History Tab
-
+  @ViewBuilder
   private var historyContent: some View {
+    if model.queue.history.isEmpty {
+      emptyMessage("No activity yet", "Your push decisions will appear here.") {
+        EmptyStateSeal(history: true, theme: theme, reduceMotion: reduceMotion)
+      }
+    } else {
+      decisionList(model.queue.history, title: "History", isHistory: true)
+    }
+  }
+
+  // The latest batch is also the first part of History. Keep the same rows at the same origin.
+  private func decisionList(_ entries: [HistoryEntry], title: String, isHistory: Bool) -> some View {
     VStack(alignment: .leading, spacing: 0) {
-      if model.queue.history.isEmpty {
-        VStack(spacing: 10) {
-          EmptyStateSeal(
-            kind: nil,
-            customSymbol: "clock.arrow.circlepath",
-            theme: theme,
-            reduceMotion: reduceMotion
-          )
-
-          VStack(spacing: 4) {
-            Text("No activity yet")
-              .font(.system(size: 18, weight: .semibold))
-              .tracking(-0.45)
-              .foregroundStyle(.primary)
-
-            Text("Your push decisions will appear here.")
-              .font(.system(size: 12.5))
-              .foregroundStyle(theme.mutedText)
-          }
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 22)
-      } else {
-        HStack(alignment: .center, spacing: 6) {
-          HStack(spacing: 7) {
-            Text("History")
-              .font(.system(size: 15, weight: .semibold))
-              .tracking(-0.35)
-              .foregroundStyle(.primary)
-
-            Text("\(model.queue.history.count)")
-              .font(.system(size: 11, weight: .semibold))
-              .monospacedDigit()
-              .foregroundStyle(theme.accentInk)
-              .padding(.horizontal, 6.5)
-              .padding(.vertical, 2)
-              .background(theme.accentInk.opacity(0.13), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-          }
-
-          Spacer(minLength: 8)
-
+      HStack(spacing: 6) {
+        Text(title)
+          .font(.system(size: 15, weight: .semibold))
+          .tracking(-0.35)
+          .foregroundStyle(.primary)
+        Spacer(minLength: 8)
+        if isHistory {
           Button {
             withMotion {
               expandedHistoryIDs.removeAll()
               model.clearHistory()
             }
           } label: {
-            HStack(spacing: 4) {
-              Image(systemName: "trash")
-                .font(.system(size: 10.5, weight: .medium))
-              Text("Clear")
-            }
+            Label("Clear", systemImage: "trash")
           }
           .buttonStyle(AccentTextButtonStyle(theme: theme, reduceMotion: reduceMotion))
           .help("Clear session history")
+        } else {
+          Text("No pending requests")
+            .font(.system(size: 11.5))
+            .foregroundStyle(theme.mutedText)
         }
-        .frame(minHeight: 24)
-        .padding(.top, 12)
-        .padding(.bottom, 7)
+      }
+      .frame(minHeight: 24)
+      .padding(.top, 12)
+      .padding(.bottom, 7)
 
-        AdaptiveScrollView(maxHeight: visibleStatus == nil ? 410 : 356) {
-          VStack(spacing: 0) {
-            ForEach(Array(model.queue.history.enumerated()), id: \.element.id) { index, entry in
-              if index > 0 {
-                Rectangle()
-                  .fill(theme.hairline)
-                  .frame(height: 1)
-              }
-
-              ReviewCardRow(
-                review: entry.review,
-                mode: .history(entry: entry),
-                isExpanded: expandedHistoryIDs.contains(entry.id),
-                theme: theme,
-                reduceMotion: reduceMotion,
-                onToggleExpand: {
-                  toggleExpanded(entry.id, in: &expandedHistoryIDs)
-                }
-              )
+      AdaptiveScrollView(maxHeight: visibleStatus == nil ? 410 : 356) {
+        VStack(spacing: 0) {
+          ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+            if index > 0 {
+              Rectangle()
+                .fill(theme.hairline)
+                .frame(height: 1)
             }
+
+            ReviewCardRow(
+              review: entry.review,
+              mode: .history(entry: entry),
+              isExpanded: expandedHistoryIDs.contains(entry.id),
+              theme: theme,
+              reduceMotion: reduceMotion,
+              onToggleExpand: {
+                toggleExpanded(entry.id, in: &expandedHistoryIDs)
+              }
+            )
           }
         }
-        .background(theme.cardFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-          RoundedRectangle(cornerRadius: 12, style: .continuous)
-            .strokeBorder(theme.hairline, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
       }
+      .background(theme.cardFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+      .overlay(
+        RoundedRectangle(cornerRadius: 12, style: .continuous)
+          .strokeBorder(theme.hairline, lineWidth: 1)
+      )
+      .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
   }
 
@@ -724,14 +625,6 @@ struct NodPopover: View {
           }
           .buttonStyle(FooterUtilityButtonStyle(theme: theme, accented: true, reduceMotion: reduceMotion))
           .help("Add a sample push request")
-        } else {
-          HStack(spacing: 5) {
-            Image(systemName: "laptopcomputer")
-              .font(.system(size: 11))
-            Text("This Mac")
-          }
-          .font(.system(size: 11))
-          .foregroundStyle(theme.mutedText)
         }
 
         Spacer(minLength: 8)
@@ -900,10 +793,11 @@ private struct ReviewCardRow: View {
       .accessibilityLabel("Select \(review.request.repository) to origin/\(review.request.branch)")
       .accessibilityValue(selected ? "Selected" : "Not selected")
 
-    case .history:
-      Image(systemName: "laptopcomputer")
-        .font(.system(size: 12.5, weight: .medium))
-        .foregroundStyle(theme.mutedText)
+    case .history(let entry):
+      let meta = OutcomeMeta(entry: entry)
+      Image(systemName: meta.symbol)
+        .font(.system(size: 14, weight: .medium))
+        .foregroundStyle(theme.color(for: meta.kind))
         .frame(width: 36, height: 34)
         .accessibilityHidden(true)
     }
@@ -916,27 +810,12 @@ private struct ReviewCardRow: View {
 
       Spacer(minLength: 6)
 
-      switch mode {
-      case .pending:
-        HStack(spacing: 4) {
-          Image(systemName: "laptopcomputer")
-            .font(.system(size: 11, weight: .medium))
-          Text("This Mac")
-        }
-        .font(.system(size: 11, weight: .medium))
-        .foregroundStyle(theme.mutedText)
-        .fixedSize()
-
-      case .history(let entry):
+      if case .history(let entry) = mode {
         let meta = OutcomeMeta(entry: entry)
-        HStack(spacing: 4) {
-          Image(systemName: meta.symbol)
-            .font(.system(size: 11, weight: .semibold))
-          Text(meta.badgeTitle)
-            .font(.system(size: 11, weight: .semibold))
-        }
-        .foregroundStyle(theme.color(for: meta.kind))
-        .fixedSize()
+        Text(meta.badgeTitle)
+          .font(.system(size: 11, weight: .semibold))
+          .foregroundStyle(theme.color(for: meta.kind))
+          .fixedSize()
       }
 
       Image(systemName: "chevron.right")
@@ -1089,7 +968,7 @@ private struct ReviewCardRow: View {
 
       detailPair(label: "Repository", value: "github.com/\(review.request.repository)", selectable: true)
       detailPair(label: "GitHub account", value: "\(formattedAccount(review.account)) (verified)")
-      detailPair(label: "Source", value: "This Mac")
+      detailPair(label: "Request source", value: "Local inbox on this Mac")
       detailPair(label: "Local branch", value: review.request.branch, selectable: true)
       detailPair(label: "Remote branch", value: "origin/" + review.request.branch, selectable: true)
       detailPair(
@@ -1435,27 +1314,14 @@ private struct StatusNoticeBanner: View {
 }
 
 private struct EmptyStateSeal: View {
-  let kind: OutcomeKind?
-  var customSymbol: String? = nil
+  let history: Bool
   let theme: HoneyTheme
   let reduceMotion: Bool
 
   @ViewState private var appeared = false
 
-  private var tint: Color {
-    guard let kind else { return theme.accentInk }
-    switch kind {
-    case .pushed: return theme.accentInk
-    case .denied, .failed: return theme.badInk
-    case .unknown: return theme.warnInk
-    }
-  }
-
-  private var showAnimatedCheck: Bool {
-    customSymbol == nil && (kind == nil || kind == .pushed)
-  }
-
   var body: some View {
+    let tint = theme.accentInk
     ZStack {
       Circle()
         .fill(tint.opacity(0.11))
@@ -1464,22 +1330,13 @@ private struct EmptyStateSeal: View {
         .strokeBorder(tint.opacity(0.75), lineWidth: 1.1)
         .frame(width: 48, height: 48)
 
-      if showAnimatedCheck {
+      if !history {
         SealCheckmarkShape()
           .trim(from: 0, to: (reduceMotion || appeared) ? 1 : 0)
           .stroke(tint, style: StrokeStyle(lineWidth: 2.2, lineCap: .round, lineJoin: .round))
           .frame(width: 22, height: 22)
       } else {
-        let symbol: String = {
-          if let customSymbol { return customSymbol }
-          switch kind {
-          case .denied: return "xmark"
-          case .failed: return "exclamationmark.triangle"
-          case .unknown: return "questionmark"
-          case .pushed, .none: return "checkmark"
-          }
-        }()
-        Image(systemName: symbol)
+        Image(systemName: "clock.arrow.circlepath")
           .font(.system(size: 19, weight: .semibold))
           .foregroundStyle(tint)
       }
