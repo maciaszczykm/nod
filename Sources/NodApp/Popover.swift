@@ -8,15 +8,16 @@ struct NodPopover: View {
   @Environment(\.colorScheme) private var colorScheme
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-  @ViewState private var activeTab: PopoverTab = .queue
+  @ViewState private var activeTab: PopoverTab
   @ViewState private var confirmingDeny = false
   @ViewState private var expandedQueueIDs: Set<UUID> = []
   @ViewState private var expandedHistoryIDs: Set<UUID> = []
   @ViewState private var dismissedStatus: String?
   @ViewState private var markGlow = false
 
-  init(model: AppModel) {
+  init(model: AppModel, initialTab: PopoverTab = .queue) {
     self.model = model
+    _activeTab = ViewState(initialValue: initialTab)
   }
 
   private var theme: HoneyTheme {
@@ -102,34 +103,12 @@ struct NodPopover: View {
         .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
       }
 
-      if model.preparing > 0 && (!pendingReviews.isEmpty || model.busy || effectiveTab == .history) {
-        PreparingBanner(count: model.preparing, theme: theme, reduceMotion: reduceMotion)
-          .padding(.top, 10)
-          .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+      // Measure both tabs in the same pass. Changing their visibility must not
+      // change the intrinsic size that AppKit uses to anchor the popover.
+      ZStack(alignment: .top) {
+        tabPanel(.queue, centered: pendingReviews.isEmpty && !model.busy) { queueContent }
+        tabPanel(.history, centered: model.queue.history.isEmpty) { historyContent }
       }
-
-      Group {
-        if effectiveTab == .history {
-          historyContent
-            .transition(
-              reduceMotion
-                ? .opacity
-                : .asymmetric(
-                  insertion: .opacity.combined(with: .offset(x: 8)),
-                  removal: .opacity.combined(with: .offset(x: -8))
-                ))
-        } else {
-          queueContent
-            .transition(
-              reduceMotion
-                ? .opacity
-                : .asymmetric(
-                  insertion: .opacity.combined(with: .offset(x: -8)),
-                  removal: .opacity.combined(with: .offset(x: 8))
-                ))
-        }
-      }
-      .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.88), value: effectiveTab)
 
       footerUtilityBar
         .padding(.top, 11)
@@ -176,6 +155,26 @@ struct NodPopover: View {
     }
   }
 
+  private func tabPanel<Content: View>(
+    _ tab: PopoverTab, centered: Bool, @ViewBuilder content: () -> Content
+  ) -> some View {
+    let active = effectiveTab == tab
+    return VStack(spacing: 0) {
+      if model.preparing > 0 && (!pendingReviews.isEmpty || model.busy || tab == .history) {
+        PreparingBanner(count: model.preparing, theme: theme, reduceMotion: reduceMotion)
+          .padding(.top, 10)
+      }
+      content()
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxHeight: .infinity, alignment: centered ? .center : .top)
+    }
+    .disabled(!active)
+    .allowsHitTesting(active)
+    .accessibilityHidden(!active)
+    .opacity(active ? 1 : 0)
+    .animation(reduceMotion ? nil : .easeInOut(duration: 0.14), value: active)
+  }
+
   // MARK: - Header
 
   private var headerView: some View {
@@ -214,19 +213,23 @@ struct NodPopover: View {
       Spacer(minLength: 8)
 
       Button {
-        withMotion {
-          confirmingDeny = false
-          activeTab = effectiveTab == .history ? .queue : .history
-        }
+        confirmingDeny = false
+        activeTab = effectiveTab == .history ? .queue : .history
       } label: {
-        HStack(spacing: 5) {
-          Image(systemName: effectiveTab == .history ? "arrow.triangle.branch" : "clock.arrow.circlepath")
-            .font(.system(size: 11.5, weight: .semibold))
-
-          if effectiveTab == .history {
+        // Keep the entire hit target under the pointer when the label changes.
+        ZStack {
+          HStack(spacing: 5) {
+            Image(systemName: "arrow.triangle.branch")
+              .font(.system(size: 11.5, weight: .semibold))
             Text(pendingReviews.isEmpty ? "Queue" : "Queue (\(pendingReviews.count))")
               .monospacedDigit()
-          } else {
+          }
+          .opacity(effectiveTab == .history ? 1 : 0)
+          .accessibilityHidden(effectiveTab != .history)
+
+          HStack(spacing: 5) {
+            Image(systemName: "clock.arrow.circlepath")
+              .font(.system(size: 11.5, weight: .semibold))
             Text("History")
             if !model.queue.history.isEmpty {
               Text("\(model.queue.history.count)")
@@ -238,6 +241,8 @@ struct NodPopover: View {
                 .background(theme.controlFill, in: Capsule())
             }
           }
+          .opacity(effectiveTab == .queue ? 1 : 0)
+          .accessibilityHidden(effectiveTab != .queue)
         }
       }
       .buttonStyle(QuietPillButtonStyle(theme: theme, reduceMotion: reduceMotion))
@@ -1778,7 +1783,7 @@ private struct FooterUtilityButtonStyle: ButtonStyle {
 
 // MARK: - Supporting Models & Honey Theme
 
-private enum PopoverTab: Equatable {
+enum PopoverTab: Equatable {
   case queue
   case history
 }
