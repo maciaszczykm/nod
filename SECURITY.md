@@ -21,8 +21,17 @@ tip at dispatch. Each update is separate and a failure stops subsequent updates.
 
 Only the app runs SSH. It connects to GitHub with strict host key checking, without
 agent forwarding or interactive login. OpenSSH can use the existing SSH agent or
-Keychain. The CLI has no SSH transport. GitHub receives read requests before approval.
+Keychain. Neither the CLI nor the optional `nod mcp` stdio server has an SSH transport
+or access to credentials. GitHub receives read requests before approval.
 Nod has no telemetry, listening network port or background service.
+
+The optional `nod mcp` server stays strictly on the untrusted client side of the inbox
+boundary. It exposes only `nod_check`, `nod_push` and `nod_status`, rejects unknown
+arguments and never provides an approval, denial or retry tool. Snapshot metadata
+(`repository`, `branch`, `head`) and the full HEAD bundle are always computed from Git
+in the requested worktree directory rather than trusted from model inputs. `nod_push`
+only queues a snapshot and returns a request ID; `nod_status` reads verified outcomes
+without resubmitting or cancelling when a bounded `wait_seconds` poll elapses.
 
 ## What to protect
 
@@ -35,7 +44,10 @@ Nod has no telemetry, listening network port or background service.
   the app as the authority for decisions. Check the remote if the outcome is uncertain.
 - History is held in memory. Temporary files can survive interruptions. Stale requests
   are rejected on startup and unexpected content may be quarantined in the inbox.
-  No authorization survives a restart. Closing the CLI cannot recall a dispatched push.
+  No authorization survives a restart. Closing the CLI or MCP server cannot recall a
+  dispatched push. `nod_status` leaves small status-only `.result` files in place so
+  repeated polls remain idempotent across MCP server restarts; if Nod exits unexpectedly
+  after claiming a request or no record is found, `nod_status` fails closed to `unknown`.
 - Check every destination and commit. The user interface shows subjects and hashes.
   It does not evaluate whether a patch is safe or contains sensitive data.
 - The release build uses an ad hoc signature and the hardened runtime. It is not
@@ -46,5 +58,5 @@ Nod has no telemetry, listening network port or background service.
 
 `just security` checks source restrictions and scans files and Git history for common
 secret formats. It also runs gitleaks, actionlint and zizmor when installed. The Security
-workflow requires all three. `just test` exercises the CLI and broker against local test
-repositories without a real GitHub account or biometric prompt.
+workflow requires all three. `just test` exercises the CLI, stdio MCP server and broker
+against local test repositories without a real GitHub account or biometric prompt.

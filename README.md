@@ -74,6 +74,7 @@ Earlier successful pushes remain on GitHub. History lasts until you quit or clea
 | --- | --- |
 | `nod check` | Check the local snapshot without asking for approval or using the network |
 | `nod push [--timeout 600]` | Wait up to the specified number of seconds after submission, 300 by default |
+| `nod mcp` | Run the optional local stdio MCP server for coding agents |
 | `nod shell-init` | Print completion definitions for zsh after `compinit` |
 | `nod --version` | Print the app version |
 
@@ -81,6 +82,67 @@ The client exits with 0 for success, 1 for failure, 2 for denial or 3 for an unk
 Interrupting it requests cancellation. A push in progress may still finish.
 For an unknown result, check the remote branch and open pull requests before considering
 a new request. Nod never retries a push.
+
+## Optional local MCP server
+
+Coding agents such as Codex, Claude Code and Antigravity can talk to Nod over a local,
+credential-free stdio MCP server using `nod mcp`. It requires no third-party packages,
+opens no network port and never approves or retries pushes. Snapshots are always derived
+from Git in the target worktree, never from model-provided claims, and the Nod macOS app
+still performs independent verification, one-time Touch ID approval and dispatch.
+
+| Tool | Effect |
+| --- | --- |
+| `nod_check` | Validate a local Git worktree offline (`path` optional) without touching the Nod inbox |
+| `nod_push` | Submit an immutable Git HEAD snapshot (`path` optional) and promptly return a `request_id` |
+| `nod_status` | Poll pending or terminal outcomes (`request_id`, optional `wait_seconds` 0–60) without resubmitting or cancelling |
+
+Because `nod_push` returns as soon as the snapshot is queued, an agent can continue other
+work while you review the destination and outgoing commits in the menu bar. If `nod_status`
+returns `unknown`, verify the remote branch and open pull requests before submitting a new
+request.
+
+Use `nod` if it is on your `PATH`, or the full path to `Nod.app/Contents/Resources/nod`
+(or `bin/nod` from a local checkout). Keep Nod running outside the agent's sandbox, and
+allow the agent's sandbox access to `/private/tmp/nod-<uid>`.
+
+### Codex (`~/.codex/config.toml`)
+
+```toml
+[mcp_servers.nod]
+command = "/Applications/Nod.app/Contents/Resources/nod"
+args = ["mcp"]
+```
+
+### Claude Code (`.mcp.json` or `claude mcp add`)
+
+```sh
+claude mcp add --transport stdio nod -- /Applications/Nod.app/Contents/Resources/nod mcp
+```
+
+```json
+{
+  "mcpServers": {
+    "nod": {
+      "command": "/Applications/Nod.app/Contents/Resources/nod",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+### Antigravity (`mcp_config.json`)
+
+```json
+{
+  "mcpServers": {
+    "nod": {
+      "command": "/Applications/Nod.app/Contents/Resources/nod",
+      "args": ["mcp"]
+    }
+  }
+}
+```
 
 ## Working on Nod
 

@@ -9,3 +9,4 @@ if [[ -d "$plugins" ]]; then
 fi
 swift test "${args[@]}" "$@"
 /usr/bin/python3 -I Tests/ClientTests.py
+/usr/bin/python3 -I Tests/McpTests.py

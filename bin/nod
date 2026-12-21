@@ -17,6 +17,11 @@ import time
 import uuid
 
 MAX_BUNDLE = 128 * 1024 * 1024
+MAX_MCP_LINE = 1024 * 1024
+MAX_STATUS_WAIT = 60.0
+MCP_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+DEFAULT_MCP_PROTOCOL = MCP_PROTOCOL_VERSIONS[0]
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 EXIT_CODES = {"pushed": 0, "failed": 1, "denied": 2, "unknown": 3}
 SPOOL = "/private/tmp/nod-" + str(os.getuid())
 NEW_FILE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
@@ -30,8 +35,22 @@ class Refused(Exception):
 class Uncertain(Exception):
     """The broker may have processed this request."""
 
+    def __init__(self, message, request_id=None):
+        super().__init__(message)
+        self.request_id = request_id
 
-def git_command(*args):
+
+def resolve_directory(path=None):
+    if path is None:
+        return None
+    if not isinstance(path, str) or not path or "\x00" in path:
+        raise Refused("Expected a non-empty directory path.")
+    if not os.path.isdir(path):
+        raise Refused("The requested path is not an existing directory.")
+    return os.path.realpath(path)
+
+
+def git_command(*args, cwd=None):
     # Honor the normal user Git configuration (especially pushInsteadOf), but
     # never pass tokens, credential sockets, or repository overrides to Git.
     env = {k: os.environ[k] for k in ("HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_NOSYSTEM")
@@ -42,18 +61,23 @@ def git_command(*args):
     return subprocess.Popen(
         ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
          "-c", "credential.helper=", "-c", "gc.auto=0", *args],
-        env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
 
-def git(*args):
-    with git_command(*args) as process:
+def git(*args, cwd=None):
+    with git_command(*args, cwd=cwd) as process:
         output = process.stdout.read()
         if process.wait():
             raise Refused("Git could not read " + args[0] + " in this worktree.")
         return output
 
 
-def snapshot():
+def worktree_root(cwd=None):
+    top = git("rev-parse", "--show-toplevel", cwd=cwd).rstrip(b"\n")
+    return os.path.realpath(top.decode("utf-8", errors="replace"))
+
+
+def snapshot(cwd=None):
     # Do not silently substitute the normal repository or configuration for
     # a caller's overrides when calculating the effective push destination.
     if any(key in os.environ for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR",
@@ -68,23 +92,23 @@ def snapshot():
         for i in range(int(count))
     ):
         raise Refused("Unexpected Git configuration override in the environment.")
-    if git("rev-parse", "--is-inside-work-tree") != b"true\n":
+    if git("rev-parse", "--is-inside-work-tree", cwd=cwd) != b"true\n":
         raise Refused("Run nod push inside a Git worktree.")
-    if git("rev-parse", "--is-shallow-repository") != b"false\n":
+    if git("rev-parse", "--is-shallow-repository", cwd=cwd) != b"false\n":
         raise Refused("Nod requires a full, non-shallow clone.")
     if git("status", "--porcelain=v1", "-z", "--untracked-files=normal",
-           "--ignore-submodules=none"):
+           "--ignore-submodules=none", cwd=cwd):
         raise Refused("The worktree must be clean, including untracked files.")
     ref = re.fullmatch(rb"refs/heads/([A-Za-z0-9][A-Za-z0-9._/-]{0,199})\n",
-                       git("symbolic-ref", "--quiet", "HEAD"))
+                       git("symbolic-ref", "--quiet", "HEAD", cwd=cwd))
     if not ref or ref[1] == b"HEAD":
         raise Refused("Nod needs an attached, supported branch.")
     branch = ref[1].decode("ascii")
-    git("check-ref-format", "refs/heads/" + branch)
-    sha = git("rev-parse", "--verify", "HEAD^{commit}")
+    git("check-ref-format", "refs/heads/" + branch, cwd=cwd)
+    sha = git("rev-parse", "--verify", "HEAD^{commit}", cwd=cwd)
     if not re.fullmatch(rb"[0-9a-f]{40}\n", sha):
         raise Refused("Nod requires a SHA-1 repository.")
-    urls = git("remote", "get-url", "--push", "--all", "origin")
+    urls = git("remote", "get-url", "--push", "--all", "origin", cwd=cwd)
     # Git's pushInsteadOf rewrite preserves the optional clone URL suffix.
     # Consume at most one literal .git, then validate the canonical name.
     remote = re.fullmatch(rb"git@github\.com:([A-Za-z0-9][A-Za-z0-9-]{0,38})/"
@@ -96,10 +120,10 @@ def snapshot():
             "branch": branch, "head": sha[:40].decode("ascii")}
 
 
-def write_bundle(output, head):
+def write_bundle(output, head, cwd=None):
     # Stream to a private, already opened file. Bound both disk and memory use.
     size = 0
-    with git_command("bundle", "create", "-", "HEAD") as process:
+    with git_command("bundle", "create", "-", "HEAD", cwd=cwd) as process:
         try:
             while True:
                 block = process.stdout.read(256 * 1024)
@@ -146,11 +170,43 @@ def ready(root):
         raise Refused("Nod is not ready. Start the Nod menu bar app first.") from None
 
 
-def stage(root, request_id):
+def is_ready(root):
+    try:
+        ready(root)
+        return True
+    except Refused:
+        return False
+
+
+def open_inbox(spool=SPOOL):
+    try:
+        root = os.open(spool, DIRECTORY)
+    except (OSError, KeyboardInterrupt):
+        raise Refused("Cannot open the Nod inbox. Start Nod and check sandbox access.") from None
+    try:
+        info = os.fstat(root)
+    except (OSError, KeyboardInterrupt):
+        os.close(root)
+        raise Refused("Could not verify the Nod inbox.") from None
+    if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        os.close(root)
+        raise Refused("Unsafe Nod inbox owner or permissions.")
+    return root
+
+
+def request_exists(root, request_id):
+    try:
+        os.stat(request_id + ".request", dir_fd=root, follow_symlinks=False)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def stage(root, request_id, cwd=None):
     staging = folder = None
     try:
         ready(root)
-        review = snapshot()
+        review = snapshot() if cwd is None else snapshot(cwd=cwd)
         # Do not expose the result/cancel name until the request is complete.
         staging = "." + str(uuid.uuid4()) + ".partial"
         os.mkdir(staging, 0o700, dir_fd=root)
@@ -161,11 +217,15 @@ def stage(root, request_id):
         fd = os.open("bundle.git", os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                      0o600, dir_fd=folder)
         with os.fdopen(fd, "w+b") as stream:
-            write_bundle(stream, review["head"])
-        if snapshot() != review:
+            if cwd is None:
+                write_bundle(stream, review["head"])
+            else:
+                write_bundle(stream, review["head"], cwd=cwd)
+        if (snapshot() if cwd is None else snapshot(cwd=cwd)) != review:
             raise Refused("The branch, HEAD, or destination changed while preparing the request.")
         ready(root)
         os.rename(staging, request_id + ".request", src_dir_fd=root, dst_dir_fd=root)
+        return review
     except BaseException as exc:
         # A signal immediately after rename must not delete an already
         # submitted request. Never traverse a replacement directory.
@@ -194,7 +254,7 @@ def unique_fields(pairs):
     return fields
 
 
-def read_result(root, request_id):
+def read_result(root, request_id, consume=True):
     name = request_id + ".result"
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
@@ -210,24 +270,175 @@ def read_result(root, request_id):
             or not isinstance(result["status"], str) or result["status"] not in EXIT_CODES
             or not isinstance(result["message"], str)):
         raise ValueError("Malformed result.")
-    with contextlib.suppress(OSError):
-        os.unlink(name, dir_fd=root)
+    if consume:
+        with contextlib.suppress(OSError):
+            os.unlink(name, dir_fd=root)
     return result["status"], "".join(c if c.isprintable() else " " for c in result["message"])
+
+
+def submit(spool=SPOOL, cwd=None):
+    try:
+        request_id = str(uuid.uuid4())
+    except (OSError, KeyboardInterrupt):
+        raise Refused("Could not create a Nod request ID.") from None
+    root = open_inbox(spool)
+    try:
+        try:
+            review = stage(root, request_id, cwd=cwd)
+            return request_id, review
+        except (KeyboardInterrupt, Uncertain, ValueError, RecursionError, OSError) as exc:
+            with contextlib.suppress(OSError):
+                os.close(os.open(request_id + ".cancel", NEW_FILE, 0o600, dir_fd=root))
+            raise Uncertain(
+                "Submission outcome is unknown. Check the remote branch and open PRs before any retry.",
+                request_id=request_id,
+            ) from exc
+    finally:
+        os.close(root)
+
+
+def check_status(request_id, wait_seconds=0.0, spool=SPOOL, tracked=None):
+    if not isinstance(request_id, str) or not UUID_RE.fullmatch(request_id):
+        raise Refused("Expected a lowercase UUID request_id returned by nod_push.")
+    if (isinstance(wait_seconds, bool) or not isinstance(wait_seconds, (int, float))
+            or not math.isfinite(wait_seconds) or wait_seconds < 0 or wait_seconds > MAX_STATUS_WAIT):
+        raise Refused(f"wait_seconds must be a finite number between 0 and {int(MAX_STATUS_WAIT)}.")
+
+    record = tracked.get(request_id) if tracked is not None else None
+    meta = {}
+    if record is not None:
+        for key in ("repository", "branch", "destination", "head", "worktree"):
+            if key in record:
+                meta[key] = record[key]
+        if record.get("terminal_result") is not None:
+            return dict(record["terminal_result"]), False
+
+    def make_terminal(st, msg):
+        payload = {
+            "ok": st == "pushed",
+            "status": st,
+            "terminal": True,
+            "request_id": request_id,
+            "verify_remote": st == "unknown",
+            "do_not_retry": st == "unknown",
+            "message": msg,
+            **meta,
+        }
+        if record is not None:
+            record["terminal_result"] = dict(payload)
+        return payload, False
+
+    def make_unknown(msg, *, terminal=False, broker_ready=None, known_request=None, error_code=None):
+        payload = {
+            "ok": False,
+            "status": "unknown",
+            "terminal": terminal,
+            "request_id": request_id,
+            "verify_remote": True,
+            "do_not_retry": True,
+            "message": msg,
+            **meta,
+        }
+        if broker_ready is not None:
+            payload["broker_ready"] = broker_ready
+        if known_request is not None:
+            payload["known_request"] = known_request
+        if error_code is not None:
+            payload["error_code"] = error_code
+        return payload
+
+    try:
+        root = open_inbox(spool)
+    except Refused as exc:
+        return make_unknown(
+            str(exc) + " Verify the remote branch and open PRs before any new request.",
+            broker_ready=False,
+            error_code="inbox_unavailable",
+        ), True
+
+    try:
+        deadline = time.monotonic() + float(wait_seconds)
+        while True:
+            try:
+                result = read_result(root, request_id, consume=False)
+            except (ValueError, UnicodeDecodeError, RecursionError):
+                return make_unknown(
+                    "Unverified broker result. Check the remote branch and open PRs before any new request.",
+                    terminal=True,
+                    error_code="unverified_result",
+                ), True
+            if result is not None:
+                return make_terminal(result[0], result[1])
+
+            broker_up = is_ready(root)
+            queued = request_exists(root, request_id)
+            known = (record is not None) or queued
+            if not known:
+                return make_unknown(
+                    "No result or queued request found for this request_id in this session. "
+                    "It may still be open in Nod from an earlier session, already completed, or never submitted. "
+                    "Check Nod, the remote branch, and open PRs before submitting a new request.",
+                    broker_ready=broker_up,
+                    known_request=False,
+                ), False
+
+            if not broker_up:
+                # Re-check once in case Nod wrote the terminal result right as it shut down.
+                try:
+                    result = read_result(root, request_id, consume=False)
+                except (ValueError, UnicodeDecodeError, RecursionError):
+                    return make_unknown(
+                        "Unverified broker result. Check the remote branch and open PRs before any new request.",
+                        terminal=True,
+                        error_code="unverified_result",
+                    ), True
+                if result is not None:
+                    return make_terminal(result[0], result[1])
+                return make_unknown(
+                    "Nod is not ready and no verified result exists for this request. "
+                    "Check Nod, the remote branch, and open PRs before any new request.",
+                    broker_ready=False,
+                ), False
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                payload = {
+                    "ok": True,
+                    "status": "pending",
+                    "terminal": False,
+                    "request_id": request_id,
+                    "broker_ready": True,
+                    "timed_out": wait_seconds > 0,
+                    "verify_remote": False,
+                    "do_not_retry": True,
+                    "message": (
+                        "Still awaiting a decision in Nod after waiting. "
+                        "Call nod_status again later without resubmitting."
+                        if wait_seconds > 0
+                        else "Awaiting a decision in the Nod menu bar app. "
+                        "Call nod_status again later without resubmitting."
+                    ),
+                    **meta,
+                }
+                return payload, False
+            time.sleep(min(remaining, 0.2))
+    except OSError:
+        return make_unknown(
+            "Could not read the Nod inbox while checking status. "
+            "Verify the remote branch and open PRs before any new request.",
+            error_code="inbox_error",
+        ), True
+    finally:
+        os.close(root)
 
 
 def push(timeout, spool=SPOOL):
     try:
         request_id = str(uuid.uuid4())
-        root = os.open(spool, DIRECTORY)
     except (OSError, KeyboardInterrupt):
         raise Refused("Cannot open the Nod inbox. Start Nod and check sandbox access.") from None
+    root = open_inbox(spool)
     try:
-        try:
-            info = os.fstat(root)
-        except (OSError, KeyboardInterrupt):
-            raise Refused("Could not verify the Nod inbox.") from None
-        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
-            raise Refused("Unsafe Nod inbox owner or permissions.")
         try:
             stage(root, request_id)
             deadline = time.monotonic() + timeout
@@ -259,30 +470,452 @@ def version():
         return plistlib.load(source)["CFBundleShortVersionString"]
 
 
+def _snapshot_fields(review, worktree=None):
+    fields = {
+        "repository": review["repository"],
+        "branch": review["branch"],
+        "destination": "origin/" + review["branch"],
+        "head": review["head"],
+    }
+    if worktree is not None:
+        fields["worktree"] = worktree
+    return fields
+
+
+class McpServer:
+    """Credential-free local stdio MCP server wrapping Nod's inbox client."""
+
+    INSTRUCTIONS = (
+        "Local GitHub push review client for the Nod macOS menu bar app. "
+        "Use nod_check to validate a clean Git worktree offline, nod_push to submit an immutable "
+        "Git snapshot for independent verification and human Touch ID review in Nod (returns a "
+        "request_id immediately), and nod_status to check pending or terminal outcomes without "
+        "resubmitting. Never retry an uncertain push without checking the remote branch and open PRs."
+    )
+
+    def __init__(self, spool=SPOOL):
+        self.spool = spool
+        self.initialized = False
+        self.protocol_version = DEFAULT_MCP_PROTOCOL
+        self.submitted = {}
+
+    def _supports_structured(self):
+        return self.protocol_version >= "2025-06-18"
+
+    def tool_definitions(self):
+        path_prop = {
+            "type": "string",
+            "description": "Optional path to the local Git worktree. Defaults to the server's working directory.",
+        }
+        check_output = {
+            "type": "object",
+            "properties": {
+                "ok": {"type": "boolean"},
+                "status": {"type": "string", "enum": ["ready", "failed"]},
+                "repository": {"type": "string"},
+                "branch": {"type": "string"},
+                "destination": {"type": "string"},
+                "head": {"type": "string"},
+                "worktree": {"type": "string"},
+                "error_code": {"type": "string"},
+                "message": {"type": "string"},
+            },
+            "required": ["ok", "status", "message"],
+            "additionalProperties": False,
+        }
+        push_output = {
+            "type": "object",
+            "properties": {
+                "ok": {"type": "boolean"},
+                "status": {"type": "string", "enum": ["pending", "failed", "unknown"]},
+                "terminal": {"type": "boolean"},
+                "submitted": {"type": "boolean"},
+                "request_id": {"type": "string"},
+                "repository": {"type": "string"},
+                "branch": {"type": "string"},
+                "destination": {"type": "string"},
+                "head": {"type": "string"},
+                "worktree": {"type": "string"},
+                "do_not_retry": {"type": "boolean"},
+                "verify_remote": {"type": "boolean"},
+                "next_action": {"type": "string"},
+                "error_code": {"type": "string"},
+                "message": {"type": "string"},
+            },
+            "required": ["ok", "status", "terminal", "do_not_retry", "verify_remote", "message"],
+            "additionalProperties": False,
+        }
+        status_output = {
+            "type": "object",
+            "properties": {
+                "ok": {"type": "boolean"},
+                "status": {"type": "string", "enum": ["pending", "pushed", "denied", "failed", "unknown"]},
+                "terminal": {"type": "boolean"},
+                "request_id": {"type": "string"},
+                "repository": {"type": "string"},
+                "branch": {"type": "string"},
+                "destination": {"type": "string"},
+                "head": {"type": "string"},
+                "worktree": {"type": "string"},
+                "broker_ready": {"type": "boolean"},
+                "known_request": {"type": "boolean"},
+                "timed_out": {"type": "boolean"},
+                "verify_remote": {"type": "boolean"},
+                "do_not_retry": {"type": "boolean"},
+                "error_code": {"type": "string"},
+                "message": {"type": "string"},
+            },
+            "required": ["ok", "status", "terminal", "verify_remote", "do_not_retry", "message"],
+            "additionalProperties": False,
+        }
+        tools = [
+            {
+                "name": "nod_check",
+                "description": (
+                    "Validate a local Git worktree offline without contacting GitHub or the Nod inbox. "
+                    "Derives repository, branch, destination and HEAD directly from Git."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"path": path_prop},
+                    "additionalProperties": False,
+                },
+                "annotations": {
+                    "readOnlyHint": True,
+                    "destructiveHint": False,
+                    "idempotentHint": True,
+                    "openWorldHint": False,
+                },
+            },
+            {
+                "name": "nod_push",
+                "description": (
+                    "Create an immutable Git HEAD bundle from a clean local worktree and submit it to "
+                    "the local Nod macOS menu bar app for independent verification and human Touch ID "
+                    "approval. Returns a request_id immediately so work can continue while awaiting the "
+                    "user's decision. Never approves or retries pushes."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"path": path_prop},
+                    "additionalProperties": False,
+                },
+                "annotations": {
+                    "readOnlyHint": False,
+                    "destructiveHint": False,
+                    "idempotentHint": False,
+                    "openWorldHint": False,
+                },
+            },
+            {
+                "name": "nod_status",
+                "description": (
+                    "Check the pending or terminal outcome of a previously submitted Nod push request "
+                    "by request_id without resubmitting, cancelling, or approving."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "request_id": {
+                            "type": "string",
+                            "description": "Lowercase UUID request_id returned by nod_push.",
+                        },
+                        "wait_seconds": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": int(MAX_STATUS_WAIT),
+                            "description": (
+                                "Optional seconds to wait for a terminal outcome before returning "
+                                "pending (0 to 60, default 0). Never cancels or retries on timeout."
+                            ),
+                        },
+                    },
+                    "required": ["request_id"],
+                    "additionalProperties": False,
+                },
+                "annotations": {
+                    "readOnlyHint": True,
+                    "destructiveHint": False,
+                    "idempotentHint": True,
+                    "openWorldHint": False,
+                },
+            },
+        ]
+        if self._supports_structured():
+            tools[0]["outputSchema"] = check_output
+            tools[1]["outputSchema"] = push_output
+            tools[2]["outputSchema"] = status_output
+        return tools
+
+    def _validate_args(self, arguments, allowed, required=()):
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            return None, "Tool arguments must be a JSON object."
+        extra = sorted(set(arguments) - set(allowed))
+        if extra:
+            return None, (
+                "Unexpected argument(s): " + ", ".join(extra)
+                + ". Snapshots are derived strictly from Git."
+            )
+        missing = [k for k in required if k not in arguments]
+        if missing:
+            return None, "Missing required argument(s): " + ", ".join(missing) + "."
+        return arguments, None
+
+    def _call_check(self, arguments):
+        args, err = self._validate_args(arguments, allowed=("path",))
+        if err:
+            return {"ok": False, "status": "failed", "error_code": "invalid_arguments", "message": err}, True
+        try:
+            cwd = resolve_directory(args.get("path"))
+            review = snapshot() if cwd is None else snapshot(cwd=cwd)
+            root_path = worktree_root(cwd=cwd)
+        except Refused as exc:
+            return {"ok": False, "status": "failed", "error_code": "refused", "message": str(exc)}, True
+        except OSError:
+            return {"ok": False, "status": "failed", "error_code": "os_error",
+                    "message": "Could not inspect the requested Git worktree."}, True
+        return {
+            "ok": True,
+            "status": "ready",
+            **_snapshot_fields(review, root_path),
+            "message": "Local snapshot is valid for review in Nod.",
+        }, False
+
+    def _call_push(self, arguments):
+        args, err = self._validate_args(arguments, allowed=("path",))
+        if err:
+            return {
+                "ok": False,
+                "status": "failed",
+                "terminal": True,
+                "submitted": False,
+                "do_not_retry": False,
+                "verify_remote": False,
+                "error_code": "invalid_arguments",
+                "message": err,
+            }, True
+        try:
+            cwd = resolve_directory(args.get("path"))
+            root_path = None
+            with contextlib.suppress(Refused, OSError):
+                root_path = worktree_root(cwd=cwd)
+            request_id, review = submit(spool=self.spool, cwd=cwd)
+        except Refused as exc:
+            return {
+                "ok": False,
+                "status": "failed",
+                "terminal": True,
+                "submitted": False,
+                "do_not_retry": False,
+                "verify_remote": False,
+                "error_code": "refused",
+                "message": str(exc),
+            }, True
+        except Uncertain as exc:
+            payload = {
+                "ok": False,
+                "status": "unknown",
+                "terminal": False,
+                "do_not_retry": True,
+                "verify_remote": True,
+                "error_code": "uncertain_submission",
+                "message": str(exc),
+            }
+            if exc.request_id is not None:
+                payload["request_id"] = exc.request_id
+                self.submitted.setdefault(exc.request_id, {"terminal_result": None})
+            return payload, True
+
+        fields = _snapshot_fields(review, root_path)
+        self.submitted[request_id] = {**fields, "terminal_result": None}
+        return {
+            "ok": True,
+            "status": "pending",
+            "terminal": False,
+            "submitted": True,
+            "request_id": request_id,
+            **fields,
+            "do_not_retry": True,
+            "verify_remote": False,
+            "next_action": "Await human review in the Nod menu bar app and poll nod_status with this request_id without resubmitting.",
+            "message": "Snapshot queued in Nod for review and Touch ID approval.",
+        }, False
+
+    def _call_status(self, arguments):
+        args, err = self._validate_args(arguments, allowed=("request_id", "wait_seconds"), required=("request_id",))
+        if err:
+            return {
+                "ok": False,
+                "status": "failed",
+                "terminal": True,
+                "verify_remote": False,
+                "do_not_retry": True,
+                "error_code": "invalid_arguments",
+                "message": err,
+            }, True
+        try:
+            return check_status(
+                args["request_id"],
+                wait_seconds=args.get("wait_seconds", 0.0),
+                spool=self.spool,
+                tracked=self.submitted,
+            )
+        except Refused as exc:
+            return {
+                "ok": False,
+                "status": "failed",
+                "terminal": True,
+                "verify_remote": False,
+                "do_not_retry": True,
+                "error_code": "invalid_arguments",
+                "message": str(exc),
+            }, True
+
+    def _ok(self, req_id, result):
+        return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+    def _err(self, req_id, code, message):
+        return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+    def handle_message(self, raw_line):
+        if not raw_line or not raw_line.strip():
+            return None
+        try:
+            text = raw_line.decode("utf-8") if isinstance(raw_line, (bytes, bytearray)) else raw_line
+            msg = json.loads(text)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return self._err(None, -32700, "Parse error.")
+
+        if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+            return self._err(None, -32600, "Invalid Request.")
+
+        has_id = "id" in msg
+        req_id = msg.get("id")
+        if has_id and (isinstance(req_id, bool) or (req_id is not None and not isinstance(req_id, (int, str)))):
+            return self._err(None, -32600, "Invalid request id.")
+
+        method = msg.get("method")
+        if not isinstance(method, str) or not method:
+            return self._err(req_id if has_id else None, -32600, "Invalid Request.")
+
+        if not has_id:
+            if method == "notifications/initialized":
+                self.initialized = True
+            return None
+
+        params = msg.get("params")
+        if method == "ping":
+            return self._ok(req_id, {})
+
+        if method == "initialize":
+            if params is not None and not isinstance(params, dict):
+                return self._err(req_id, -32602, "Invalid initialize params.")
+            requested = (params or {}).get("protocolVersion")
+            if isinstance(requested, str) and requested in MCP_PROTOCOL_VERSIONS:
+                self.protocol_version = requested
+            else:
+                self.protocol_version = DEFAULT_MCP_PROTOCOL
+            self.initialized = True
+            return self._ok(req_id, {
+                "protocolVersion": self.protocol_version,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "nod", "version": version()},
+                "instructions": self.INSTRUCTIONS,
+            })
+
+        if not self.initialized:
+            return self._err(req_id, -32002, "Server not initialized.")
+
+        if method == "tools/list":
+            if params is not None and not isinstance(params, dict):
+                return self._err(req_id, -32602, "Invalid tools/list params.")
+            return self._ok(req_id, {"tools": self.tool_definitions()})
+
+        if method == "tools/call":
+            if not isinstance(params, dict) or not isinstance(params.get("name"), str):
+                return self._err(req_id, -32602, "Invalid tools/call params.")
+            name = params["name"]
+            arguments = params.get("arguments")
+            if name == "nod_check":
+                payload, is_error = self._call_check(arguments)
+            elif name == "nod_push":
+                payload, is_error = self._call_push(arguments)
+            elif name == "nod_status":
+                payload, is_error = self._call_status(arguments)
+            else:
+                return self._err(req_id, -32602, "Unknown tool: " + name)
+            result = {
+                "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+                "isError": is_error,
+            }
+            if self._supports_structured():
+                result["structuredContent"] = payload
+            return self._ok(req_id, result)
+
+        return self._err(req_id, -32601, "Method not found.")
+
+
+def serve_mcp(stdin=None, stdout=None, spool=SPOOL):
+    in_stream = sys.stdin.buffer if stdin is None else stdin
+    out_stream = sys.stdout.buffer if stdout is None else stdout
+    server = McpServer(spool=spool)
+
+    def emit(response):
+        encoded = (json.dumps(response, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+        out_stream.write(encoded)
+        out_stream.flush()
+
+    try:
+        while True:
+            raw = in_stream.readline(MAX_MCP_LINE + 1)
+            if not raw:
+                return 0
+            if len(raw) > MAX_MCP_LINE:
+                if not raw.endswith(b"\n"):
+                    while True:
+                        discard = in_stream.readline(MAX_MCP_LINE)
+                        if not discard or discard.endswith(b"\n"):
+                            break
+                emit(server._err(None, -32600, "Message exceeds size limit."))
+                continue
+            response = server.handle_message(raw)
+            if response is not None:
+                emit(response)
+    except (KeyboardInterrupt, BrokenPipeError):
+        return 0
+
+
 def main():
     if sys.argv[1:] == ["--version"]:
         print("nod " + version())
         return 0
     if sys.argv[1:] == ["shell-init"]:
-        print("_nod() { _arguments '1:command:(check push shell-init)' '--timeout[seconds to wait]:seconds:' '--version[print version]' }")
+        print("_nod() { _arguments '1:command:(check push mcp shell-init)' '--timeout[seconds to wait]:seconds:' '--version[print version]' }")
         print("compdef _nod nod")
         return 0
     parser = argparse.ArgumentParser(description=__doc__, epilog="Use nod --version or nod shell-init for zsh completion.")
-    parser.add_argument("command", choices=["check", "push"],
-                        help="check the local snapshot offline, or submit it for review")
-    parser.add_argument("--timeout", type=float, default=300, metavar="SECONDS",
-                        help="wait for a reviewer for this long after submission (default 300)")
+    parser.add_argument("command", choices=["check", "push", "mcp"],
+                        help="check the local snapshot offline, submit it for review, or run the local stdio MCP server")
+    parser.add_argument("--timeout", type=float, default=None, metavar="SECONDS",
+                        help="wait for a reviewer for this long after submission with push (default 300)")
     args = parser.parse_args()
-    if not math.isfinite(args.timeout) or args.timeout <= 0:
+    if args.command == "mcp" and args.timeout is not None:
+        parser.error("--timeout only applies to nod push")
+    timeout = 300 if args.timeout is None else args.timeout
+    if not math.isfinite(timeout) or timeout <= 0:
         parser.error("--timeout must be positive and finite")
     for sig in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, interrupted)
+    if args.command == "mcp":
+        return serve_mcp()
     try:
         if args.command == "check":
             review = snapshot()
             print("nod: local snapshot — {repository}  {branch} → origin/{branch}  {head}".format(**review))
             return 0
-        status, message = push(args.timeout)
+        status, message = push(timeout)
     except Refused as exc:
         status, message = "failed", str(exc)
     except Uncertain as exc:

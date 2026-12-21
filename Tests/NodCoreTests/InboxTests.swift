@@ -188,6 +188,137 @@ struct InboxTests {
     #expect(try f.git("--git-dir=" + f.remote.path, "rev-parse", "refs/heads/main") == sha)
   }
 
+  @Test func mcpThroughLocalRemote() async throws {
+    let f = try Fixture()
+    defer { f.cleanup() }
+    try f.git("init", "--template=", "-b", "main")
+    try f.git("init", "--template=", "--bare", f.remote.path)
+    try f.git(
+      "config", "--file", f.dir.appendingPathComponent(".gitconfig").path,
+      "url.git@github.com:.pushInsteadOf", "https://github.com/")
+    try f.git("remote", "add", "origin", "https://github.com/example/nod.git")
+    try f.git("commit", "--allow-empty", "-m", "Test the MCP approval pipeline")
+    let sha = try f.git("rev-parse", "HEAD")
+    let inbox = try Inbox(directory: f.spool)
+    try await inbox.start()
+    let client = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("bin/nod")
+    let task = Process()
+    task.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+    task.currentDirectoryURL = f.repository
+    task.environment = [
+      "HOME": f.dir.path, "PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1",
+      "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "commit.gpgSign", "GIT_CONFIG_VALUE_0": "false",
+    ]
+    task.arguments = [
+      "-I", "-c", "import sys,runpy;sys.exit(runpy.run_path(sys.argv[1])['serve_mcp'](spool=sys.argv[2]))",
+      client.path, f.spool.path,
+    ]
+    let stdinPipe = Pipe(), stdoutPipe = Pipe()
+    task.standardInput = stdinPipe
+    task.standardOutput = stdoutPipe
+    try task.run()
+    defer {
+      try? stdinPipe.fileHandleForWriting.close()
+      if task.isRunning { task.terminate() }
+      task.waitUntilExit()
+    }
+
+    var buffer = Data()
+    func send(_ object: [String: Any], expectReply: Bool = true) throws -> [String: Any]? {
+      var line = try JSONSerialization.data(withJSONObject: object)
+      line.append(0x0A)
+      try stdinPipe.fileHandleForWriting.write(contentsOf: line)
+      guard expectReply else { return nil }
+      while !buffer.contains(0x0A) {
+        let chunk = stdoutPipe.fileHandleForReading.availableData
+        try #require(!chunk.isEmpty)
+        buffer.append(chunk)
+      }
+      let newline = try #require(buffer.firstIndex(of: 0x0A))
+      let frame = buffer.prefix(upTo: newline)
+      buffer.removeSubrange(...newline)
+      return try JSONSerialization.jsonObject(with: Data(frame)) as? [String: Any]
+    }
+
+    func toolPayload(_ response: [String: Any]?) throws -> [String: Any] {
+      let result = try #require(response?["result"] as? [String: Any])
+      return try #require(result["structuredContent"] as? [String: Any])
+    }
+
+    _ = try send([
+      "jsonrpc": "2.0", "id": 1, "method": "initialize",
+      "params": ["protocolVersion": "2025-06-18"],
+    ])
+    _ = try send(["jsonrpc": "2.0", "method": "notifications/initialized"], expectReply: false)
+
+    let check = try toolPayload(
+      send([
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": ["name": "nod_check", "arguments": [:]],
+      ]))
+    #expect(check["status"] as? String == "ready")
+    #expect(check["head"] as? String == sha)
+
+    let submitted = try toolPayload(
+      send([
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": ["name": "nod_push", "arguments": [:]],
+      ]))
+    #expect(submitted["status"] as? String == "pending")
+    #expect(submitted["submitted"] as? Bool == true)
+    let requestID = try #require(submitted["request_id"] as? String)
+
+    // Broker claims the request and prepares a review; remote stays untouched.
+    let ticket = try #require(try await inbox.next())
+    defer { ticket.cleanup() }
+    #expect(ticket.id.uuidString.lowercased() == requestID)
+    #expect(ticket.request == PushRequest(repository: "example/nod", branch: "main", head: sha))
+    let broker = GitBroker(fixture: f.remote) { "example" }
+    let review = try await broker.prepare(ticket.request, bundle: ticket.bundle)
+    var queue = ReviewQueue()
+    queue.enqueue(review)
+    #expect(try f.git("--git-dir=" + f.remote.path, "for-each-ref").isEmpty)
+
+    // Even after the .request directory is claimed, nod_status reports pending without resubmitting.
+    let pending = try toolPayload(
+      send([
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": ["name": "nod_status", "arguments": ["request_id": requestID]],
+      ]))
+    #expect(pending["status"] as? String == "pending")
+    #expect(pending["terminal"] as? Bool == false)
+
+    // Explicit test-only approval against the local bare fixture.
+    try #require(queue.begin() == [review])
+    try await broker.push(review)
+    queue.finish(review.id, outcome: .pushed)
+    try await inbox.reply(ticket.id, .pushed)
+
+    let done = try toolPayload(
+      send([
+        "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        "params": ["name": "nod_status", "arguments": ["request_id": requestID]],
+      ]))
+    #expect(done["status"] as? String == "pushed")
+    #expect(done["terminal"] as? Bool == true)
+    #expect(done["ok"] as? Bool == true)
+
+    // Repeated nod_status stays idempotent and never creates a second request.
+    let repeated = try toolPayload(
+      send([
+        "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+        "params": ["name": "nod_status", "arguments": ["request_id": requestID]],
+      ]))
+    #expect(repeated["status"] as? String == "pushed")
+    #expect(try await inbox.next() == nil)
+    #expect(try f.git("--git-dir=" + f.remote.path, "rev-parse", "refs/heads/main") == sha)
+
+    try stdinPipe.fileHandleForWriting.close()
+    task.waitUntilExit()
+    #expect(task.terminationStatus == 0)
+  }
+
   @Test func noReplayOrSymlinks() async throws {
     let f = try Fixture()
     defer { f.cleanup() }
