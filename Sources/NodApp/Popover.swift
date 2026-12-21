@@ -5,7 +5,10 @@ import SwiftUI
 struct NodPopover: View {
   @ObservedObject var model: AppModel
 
-  @Environment(\.colorScheme) private var colorScheme
+  static let width: CGFloat = 600
+  private let railWidth: CGFloat = 53
+  fileprivate static let contentInset: CGFloat = 19
+  private let outline = RoundedRectangle(cornerRadius: 16, style: .circular)
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   @ViewState private var activeTab: PopoverTab
@@ -15,13 +18,19 @@ struct NodPopover: View {
   @ViewState private var dismissedStatus: String?
   @ViewState private var markGlow = false
 
-  init(model: AppModel, initialTab: PopoverTab = .queue) {
+  init(model: AppModel, initialTab: PopoverTab = .queue, confirmingDeny: Bool = false) {
     self.model = model
+    _confirmingDeny = ViewState(initialValue: confirmingDeny)
     _activeTab = ViewState(initialValue: initialTab)
   }
 
-  private var theme: HoneyTheme {
-    HoneyTheme(colorScheme: colorScheme)
+  private let theme = AyuTheme()
+
+  // Without pending requests, match Settings so switching tabs doesn't resize the panel.
+  // Otherwise only reserve space for the rail.
+  private var minimumHeight: CGFloat {
+    if pendingReviews.isEmpty && !model.busy { return 302 }
+    return model.demo ? 258 : 220
   }
 
   private var pendingReviews: [Review] {
@@ -67,17 +76,19 @@ struct NodPopover: View {
     Set(selectedReviews.map { $0.account.lowercased() }).count > 1
   }
 
+  private var showRowAccounts: Bool {
+    model.busy || confirmingDeny || Set(pendingReviews.map { $0.account.lowercased() }).count > 1
+  }
+
   private var queueMaxListHeight: CGFloat {
     var reserve: CGFloat = 0
     if visibleStatus != nil { reserve += 50 }
     if model.preparing > 0 { reserve += 38 }
-    return max(200, 326 - reserve)
+    return max(200, 420 - reserve)
   }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
-      headerView
-
       if let statusText = visibleStatus {
         StatusNoticeBanner(
           message: statusText,
@@ -93,7 +104,7 @@ struct NodPopover: View {
         .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
       }
 
-      if model.preparing > 0 && (!pendingReviews.isEmpty || model.busy || effectiveTab == .history) {
+      if model.preparing > 0 && (!pendingReviews.isEmpty || model.busy || effectiveTab != .queue) {
         PreparingBanner(count: model.preparing, theme: theme, reduceMotion: reduceMotion)
           .padding(.top, 10)
       }
@@ -101,18 +112,27 @@ struct NodPopover: View {
       // Only the visible tab should contribute to the popover's preferred height.
       switch effectiveTab {
       case .queue: queueContent
-      case .history: historyContent
+      case .history: historyContent.onExitCommand { activeTab = .queue }
+      case .settings: settings.onExitCommand { activeTab = .queue }
       }
-
-      footerUtilityBar
-        .padding(.top, 11)
     }
-    .padding(.horizontal, 15)
-    .padding(.top, 14)
-    .padding(.bottom, 12)
-    .frame(width: 418)
-    .frame(maxHeight: 640, alignment: .top)
+    .padding(.horizontal, Self.contentInset)
+    .padding(.leading, railWidth)
+    .frame(width: Self.width - 2)
+    // Measure the content before reserving room for the rail. Otherwise a short
+    // scroll view can expand to its maximum and push the actions outside the clip.
+    .frame(maxHeight: 638, alignment: .top)
     .fixedSize(horizontal: false, vertical: true)
+    .frame(minHeight: minimumHeight, alignment: .top)
+    .overlay(alignment: .leading) { sidebar }
+    .background(theme.cardFill)
+    .clipShape(RoundedRectangle(cornerRadius: 15, style: .circular))
+    .padding(1)
+    .background(theme.outline)
+    .clipShape(outline)
+    .foregroundStyle(theme.subText)
+    .tint(theme.accentInk)
+    .environment(\.colorScheme, .dark)
     .onReceive(model.$visible) { visible in
       if !visible { confirmingDeny = false }
     }
@@ -152,92 +172,113 @@ struct NodPopover: View {
     }
   }
 
-  // MARK: - Header
-
-  private var headerView: some View {
-    HStack(spacing: 9) {
-      ZStack {
-        if markGlow {
-          Circle()
-            .fill(theme.accentInk.opacity(colorScheme == .dark ? 0.28 : 0.22))
-            .frame(width: 34, height: 34)
-            .blur(radius: 7)
-            .transition(.opacity)
+  private var sidebar: some View {
+    VStack(spacing: 4) {
+      RiseMark(nodCount: model.nodCount)
+        .frame(width: 21, height: 15)
+        .foregroundStyle(theme.accentInk)
+        .shadow(color: theme.accentInk.opacity(markGlow ? 0.6 : 0), radius: 5)
+        .padding(.top, 5)
+        .padding(.bottom, 15)
+      navigation(.queue, "Inbox", "tray", pendingReviews.count)
+        .keyboardShortcut("1", modifiers: .command)
+        .overlay(alignment: .topTrailing) {
+          if effectiveTab != .queue && !pendingReviews.isEmpty {
+            Text("\(pendingReviews.count)")
+              .font(.system(size: 10, weight: .bold))
+              .foregroundStyle(theme.buttonText)
+              .frame(width: 15, height: 15)
+              .background(theme.accentInk, in: Circle())
+              .allowsHitTesting(false)
+              .accessibilityHidden(true)
+          }
         }
-
-        RiseMark(nodCount: model.nodCount)
-          .foregroundStyle(.primary)
-          .frame(width: 28, height: 26)
-      }
-      .frame(width: 28, height: 26)
-      .padding(.leading, -0.5)
-      .accessibilityHidden(true)
-
-      Text("Nod")
-        .font(.system(size: 17, weight: .bold))
-        .tracking(-0.4)
-
+      navigation(.history, "Activity", "clock.arrow.circlepath", model.queue.history.count)
+        .keyboardShortcut("2", modifiers: .command)
+      navigation(.settings, "Settings", "gearshape")
+        .keyboardShortcut(",", modifiers: .command)
+      Spacer(minLength: 4)
       if model.demo {
-        Text("Demo")
-          .font(.system(size: 11, weight: .medium))
-          .foregroundStyle(theme.accentInk)
-          .padding(.horizontal, 7)
-          .padding(.vertical, 3)
-          .background(theme.accentInk.opacity(0.12), in: Capsule())
+        railButton("Add a demo request", "plus") {
+          model.addDemo()
+          activeTab = .queue
+          confirmingDeny = false
+        }
+        .disabled(model.busy || pendingReviews.count >= 8)
       }
-
-      Spacer(minLength: 8)
-
-      HStack(spacing: 2) {
-        tabButton(.queue, title: "Queue", count: pendingReviews.count)
-        tabButton(.history, title: "History", count: model.queue.history.count)
-      }
-      .padding(3)
-      .background(theme.cardFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-      .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(theme.hairline))
-      .disabled(model.busy)
-      .opacity(model.busy ? 0.6 : 1)
+      railButton("Quit Nod", "power", destructive: true) { NSApp.terminate(nil) }
+        .keyboardShortcut("q", modifiers: .command)
+        .disabled(!model.canQuit)
+        .help(model.canQuit ? "Quit Nod (⌘Q)" : "Wait for the current operation to finish")
     }
+    .padding(.vertical, 12)
+    .frame(width: railWidth)
+    .frame(maxHeight: .infinity)
+    .background(theme.rail)
+    .overlay(alignment: .trailing) { Rectangle().fill(theme.hairline).frame(width: 1) }
   }
 
-  private func tabButton(_ tab: PopoverTab, title: String, count: Int) -> some View {
+  private func navigation(_ tab: PopoverTab, _ title: String, _ symbol: String, _ count: Int? = nil) -> some View {
     let selected = effectiveTab == tab
-    let shortcut: KeyboardShortcut? = selected ? nil : (tab == .queue ? .cancelAction : .init("2", modifiers: .command))
-    return Button {
-      guard !selected else { return }
+    let label = count.map { "\(title) (\($0))" } ?? title
+    return railButton(label, symbol, selected: selected) {
       confirmingDeny = false
       activeTab = tab
-    } label: {
-      HStack(spacing: 5) {
-        Text(title)
-        if count > 0 {
-          Text("\(count)").monospacedDigit().font(.system(size: 11, weight: .semibold))
-        }
-      }
-      .font(.system(size: 12, weight: .medium))
-      .foregroundStyle(selected ? theme.accentInk : theme.subText)
-      .frame(width: 80, height: 24)
-      .background(
-        selected ? theme.accentInk.opacity(0.13) : Color.clear,
-        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-      )
-      .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
-    .keyboardShortcut(shortcut)
+    .disabled(model.busy)
     .accessibilityAddTraits(selected ? .isSelected : [])
   }
 
-  // MARK: - Queue Tab
+  private func railButton(
+    _ label: String, _ symbol: String, selected: Bool = false, destructive: Bool = false,
+    action: @escaping () -> Void
+  ) -> some View {
+    Button(action: action) {
+      Image(systemName: symbol)
+        .font(.system(size: 15))
+        .frame(width: 34, height: 34)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(RailStyle(selected: selected, destructive: destructive))
+    .accessibilityLabel(label)
+    .help(label)
+  }
+
+  private var settings: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      Text("Settings")
+        .font(.system(size: 15, weight: .semibold))
+        .tracking(-0.35)
+        .foregroundStyle(theme.titleText)
+        .frame(height: 44)
+      settingRule
+      SettingRow("Show commit IDs", "Display an ID for each outgoing commit.", isOn: $model.preferences.showHashes)
+      settingRule
+      SettingRow(
+        "Show full commit IDs", "Use all 40 characters instead of the short ID.", isOn: $model.preferences.fullHashes
+      )
+      .disabled(!model.preferences.showHashes)
+      .opacity(model.preferences.showHashes ? 1 : 0.45)
+      settingRule
+      LoginSetting(model: model)
+      settingRule
+      SettingRow(
+        "Open Inbox automatically", "Show the popover when a new request is ready.", isOn: $model.preferences.autoOpen)
+    }
+    .padding(.bottom, 6)
+  }
+
+  private var settingRule: some View {
+    Rectangle().fill(theme.hairline).frame(height: 1)
+  }
 
   @ViewBuilder
   private var queueContent: some View {
     if model.busy || !pendingReviews.isEmpty {
       VStack(alignment: .leading, spacing: 0) {
-        queueHeading
-          .padding(.top, 12)
-          .padding(.bottom, 7)
-
+        if confirmingDeny {
+          Text("Deny \(requestCount(selectedReviews.count))?").font(.headline).padding(.top, 12)
+        }
         if !displayedQueueReviews.isEmpty {
           AdaptiveScrollView(maxHeight: queueMaxListHeight) {
             VStack(spacing: 0) {
@@ -249,6 +290,8 @@ struct NodPopover: View {
                 }
 
                 ReviewCardRow(
+                  preferences: model.preferences,
+                  showAccount: showRowAccounts,
                   review: review,
                   mode: .pending(
                     selected: model.queue.selected.contains(review.id),
@@ -281,56 +324,20 @@ struct NodPopover: View {
               value: displayedQueueReviews.map(\.id)
             )
           }
-          .background(theme.cardFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-          .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-              .strokeBorder(theme.hairline, lineWidth: 1)
-          )
-          .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+          .frame(minHeight: minimumHeight - 57, alignment: .top)
         }
-
+        // Keep the action bar pinned even for a single short request.
+        // The footer rule runs all the way from the rail to the outer stroke.
+        Rectangle().fill(theme.hairline).frame(height: 1).padding(.horizontal, -Self.contentInset)
         queueActionsFooter
-          .padding(.top, 11)
+          .padding(.horizontal, -1)
+          .padding(.vertical, 12)
+          .frame(maxWidth: .infinity)
+          .background { theme.footer.padding(.horizontal, -Self.contentInset) }
       }
     } else {
       emptyQueueContent
     }
-  }
-
-  private var queueHeading: some View {
-    HStack(alignment: .center, spacing: 6) {
-      if model.busy {
-        let count = displayedQueueReviews.count
-        Text(model.denying ? "Denying…" : count > 0 ? "Approving \(pushCount(count))…" : "Approving…")
-          .font(.system(size: 15, weight: .semibold))
-          .tracking(-0.35)
-          .foregroundStyle(.primary)
-      } else if confirmingDeny {
-        Text("Deny \(pushCount(selectedReviews.count))?")
-          .font(.system(size: 15, weight: .semibold))
-          .tracking(-0.35)
-          .foregroundStyle(.primary)
-      } else {
-        Text("Pending pushes")
-          .font(.system(size: 15, weight: .semibold))
-          .tracking(-0.35)
-          .foregroundStyle(.primary)
-      }
-
-      Spacer(minLength: 8)
-
-      if !model.busy && !confirmingDeny {
-        Button {
-          withMotion {
-            model.toggleAll()
-          }
-        } label: {
-          Text(allSelected ? "Deselect all" : "Select all")
-        }
-        .buttonStyle(AccentTextButtonStyle(theme: theme, reduceMotion: reduceMotion))
-      }
-    }
-    .frame(minHeight: 24)
   }
 
   @ViewBuilder
@@ -358,7 +365,7 @@ struct NodPopover: View {
             Image(systemName: "clock")
               .font(.system(size: 11, weight: .medium))
               .foregroundStyle(theme.accentInk)
-            Text("\(pushCount(remaining)) will stay in the queue.")
+            Text("\(requestCount(remaining)) will stay in the queue.")
               .font(.system(size: 11.5))
               .foregroundStyle(theme.mutedText)
             Spacer(minLength: 0)
@@ -369,13 +376,13 @@ struct NodPopover: View {
         }
 
         HStack(spacing: 8) {
+          Spacer(minLength: 0)
           Button("Cancel") {
             withMotion {
               confirmingDeny = false
             }
           }
-          .buttonStyle(SecondaryActionButtonStyle(theme: theme, destructiveHover: false, reduceMotion: reduceMotion))
-          .frame(width: 116)
+          .buttonStyle(ActionStyle(fill: theme.controlFill, ink: theme.subText))
           .keyboardShortcut(.cancelAction)
 
           Button {
@@ -386,90 +393,57 @@ struct NodPopover: View {
           } label: {
             HStack(spacing: 6) {
               Image(systemName: "xmark.circle.fill")
-                .font(.system(size: 13.5, weight: .semibold))
-              Text("Deny \(pushCount(selectedReviews.count))")
+                .font(.system(size: 14, weight: .semibold))
+              Text("Deny \(requestCount(selectedReviews.count))")
             }
           }
-          .buttonStyle(DestructiveActionButtonStyle(theme: theme, reduceMotion: reduceMotion))
+          .buttonStyle(ActionStyle(fill: theme.badInk, ink: theme.buttonText))
           .disabled(selectedReviews.isEmpty)
         }
       }
       .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 6)))
     } else {
-      VStack(spacing: 8) {
-        HStack(spacing: 8) {
-          Button(allSelected && selectedReviews.count > 1 ? "Deny all" : "Deny") {
-            withMotion {
-              confirmingDeny = true
+      HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 3) {
+          if hasMultipleAccounts {
+            Text("Select one account").foregroundStyle(theme.warnInk)
+          } else if showRowAccounts && selectedReviews.isEmpty {
+            Text("Multiple accounts")
+          } else if let account = selectedReviews.first?.account ?? pendingReviews.first?.account {
+            HStack(spacing: 4) {
+              Image(systemName: "checkmark.shield").foregroundStyle(theme.okInk)
+              Text(formattedAccount(account))
+              if model.demo { Text("Demo").foregroundStyle(theme.accentInk) }
             }
           }
-          .buttonStyle(SecondaryActionButtonStyle(theme: theme, destructiveHover: true, reduceMotion: reduceMotion))
-          .frame(width: 112)
-          .disabled(selectedReviews.isEmpty)
-
-          Button {
-            model.approve()
-          } label: {
-            HStack(spacing: 7) {
-              Image(systemName: "touchid")
-                .font(.system(size: 15.5, weight: .semibold))
-              Text(approveButtonLabel)
-                .monospacedDigit()
-            }
-          }
-          .buttonStyle(HoneyPrimaryButtonStyle(theme: theme, reduceMotion: reduceMotion))
-          .disabled(selectedReviews.isEmpty || hasMultipleAccounts)
-          .help("Approve selected pushes with Touch ID")
-        }
-
-        Text(selectionFootnote)
-          .font(.system(size: 11.5))
+          Text(
+            "\(selectedReviews.count) of \(pendingReviews.count) selected · \(commitCount(selectedReviews.reduce(0) { $0 + $1.commits.count }))"
+          )
           .foregroundStyle(theme.mutedText)
-          .multilineTextAlignment(.center)
-          .frame(maxWidth: .infinity)
-          .monospacedDigit()
+        }
+        .font(.system(size: 11.5))
+        .fixedSize(horizontal: false, vertical: true)
+        Spacer(minLength: 0)
+        Button(allSelected ? "Deselect all" : "Select all") { model.toggleAll() }
+          .buttonStyle(ActionStyle(fill: .clear, ink: theme.mutedText))
+        Button("Deny") {
+          confirmingDeny = true
+        }
+        .buttonStyle(ActionStyle(fill: theme.controlFill, ink: theme.subText))
+        .disabled(selectedReviews.isEmpty)
+        Button {
+          model.approve()
+        } label: {
+          Label("Approve", systemImage: "touchid")
+        }
+        .buttonStyle(ActionStyle(fill: theme.accentInk, ink: theme.buttonText))
+        .disabled(selectedReviews.isEmpty || hasMultipleAccounts)
+        .help("Approve selected requests with Touch ID")
       }
-      .transition(.opacity)
+      .font(.system(size: 12, weight: .semibold))
     }
   }
 
-  private var approveButtonLabel: String {
-    let count = selectedReviews.count
-    if count == 0 {
-      return "Approve"
-    }
-    if allSelected && count > 1 {
-      return "Approve all \(count)"
-    }
-    return "Approve \(pushCount(count))"
-  }
-
-  private var selectionFootnote: String {
-    let count = selectedReviews.count
-    guard count > 0 else {
-      return "Select a push to continue"
-    }
-    if hasMultipleAccounts {
-      return "Select pushes for one GitHub account to approve."
-    }
-    let totalCommits = selectedReviews.reduce(0) { $0 + max(1, $1.commits.count) }
-    let selectionPrefix = count < pendingReviews.count ? "\(count) of \(pendingReviews.count) selected · " : ""
-    let allFF = selectedReviews.allSatisfy { $0.base != nil }
-    let allNew = selectedReviews.allSatisfy { $0.base == nil }
-    let modeText: String
-    if allFF {
-      modeText = "Fast-forward only"
-    } else if allNew {
-      modeText = count == 1 ? "New branch" : "New branches"
-    } else {
-      modeText = "Fast-forward & new branch"
-    }
-    return "\(selectionPrefix)\(commitCount(totalCommits)) · \(modeText)"
-  }
-
-  // MARK: - Empty Queue and History
-
-  // Share the icon box, baselines and padding so swapping text cannot move either line.
   private func emptyMessage<Icon: View>(_ title: String, _ detail: String, @ViewBuilder icon: () -> Icon) -> some View {
     VStack(spacing: 10) {
       icon().frame(width: 48, height: 48)
@@ -477,22 +451,22 @@ struct NodPopover: View {
         Text(title)
           .font(.system(size: 18, weight: .semibold))
           .tracking(-0.45)
-          .foregroundStyle(.primary)
+          .foregroundStyle(theme.titleText)
         Text(detail)
           .font(.system(size: 12.5))
           .foregroundStyle(theme.mutedText)
       }
     }
     .frame(maxWidth: .infinity)
-    .padding(.vertical, 22)
+    .frame(height: minimumHeight)
   }
 
   @ViewBuilder
   private var emptyQueueContent: some View {
     if model.preparing > 0 {
       emptyMessage(
-        model.preparing == 1 ? "Preparing push request…" : "Preparing \(model.preparing) push requests…",
-        "Inspecting outgoing commits."
+        model.preparing == 1 ? "Preparing request…" : "Preparing \(model.preparing) requests…",
+        "Checking the details for review."
       ) {
         ProgressView().controlSize(.small)
       }
@@ -514,11 +488,11 @@ struct NodPopover: View {
   @ViewBuilder
   private var historyContent: some View {
     if model.queue.history.isEmpty {
-      emptyMessage("No activity yet", "Your push decisions will appear here.") {
+      emptyMessage("No activity yet", "Your decisions will appear here.") {
         EmptyStateSeal(history: true, theme: theme, reduceMotion: reduceMotion)
       }
     } else {
-      decisionList(model.queue.history, title: "History", isHistory: true)
+      decisionList(model.queue.history, title: "Activity", isHistory: true)
     }
   }
 
@@ -529,7 +503,7 @@ struct NodPopover: View {
         Text(title)
           .font(.system(size: 15, weight: .semibold))
           .tracking(-0.35)
-          .foregroundStyle(.primary)
+          .foregroundStyle(theme.titleText)
         Spacer(minLength: 8)
         if isHistory {
           Button {
@@ -562,6 +536,8 @@ struct NodPopover: View {
             }
 
             ReviewCardRow(
+              preferences: model.preferences,
+              showAccount: true,
               review: entry.review,
               mode: .history(entry: entry),
               isExpanded: expandedHistoryIDs.contains(entry.id),
@@ -574,62 +550,9 @@ struct NodPopover: View {
           }
         }
       }
-      .background(theme.cardFill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-      .overlay(
-        RoundedRectangle(cornerRadius: 12, style: .continuous)
-          .strokeBorder(theme.hairline, lineWidth: 1)
-      )
-      .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+      .padding(.bottom, 10)
     }
   }
-
-  // MARK: - Footer Utility Bar
-
-  private var footerUtilityBar: some View {
-    VStack(spacing: 9) {
-      Rectangle()
-        .fill(theme.hairline)
-        .frame(height: 1)
-
-      HStack(spacing: 8) {
-        if model.demo {
-          Button {
-            withMotion {
-              model.addDemo()
-            }
-          } label: {
-            HStack(spacing: 5) {
-              Image(systemName: "plus")
-                .font(.system(size: 11, weight: .semibold))
-              Text("Add request")
-            }
-          }
-          .buttonStyle(FooterUtilityButtonStyle(theme: theme, accented: true, reduceMotion: reduceMotion))
-          .disabled(pendingReviews.count >= 8)
-          .help("Add a sample push request")
-        }
-
-        Spacer(minLength: 8)
-
-        Button {
-          NSApp.terminate(nil)
-        } label: {
-          HStack(spacing: 4.5) {
-            Image(systemName: "power")
-              .font(.system(size: 10.5, weight: .semibold))
-            Text("Quit")
-          }
-        }
-        .buttonStyle(FooterUtilityButtonStyle(theme: theme, accented: false, reduceMotion: reduceMotion))
-        .keyboardShortcut("q", modifiers: .command)
-        .disabled(!model.canQuit)
-        .help(model.canQuit ? "Quit Nod" : "Finish or cancel the current operation before quitting")
-      }
-      .padding(.horizontal, -7)
-    }
-  }
-
-  // MARK: - Helpers
 
   private func toggleExpanded(_ id: UUID, in storage: inout Set<UUID>) {
     withMotion {
@@ -658,10 +581,12 @@ private enum ReviewRowMode {
 }
 
 private struct ReviewCardRow: View {
+  let preferences: Preferences
+  let showAccount: Bool
   let review: Review
   let mode: ReviewRowMode
   let isExpanded: Bool
-  let theme: HoneyTheme
+  let theme: AyuTheme
   let reduceMotion: Bool
   let onToggleExpand: () -> Void
 
@@ -701,6 +626,8 @@ private struct ReviewCardRow: View {
     return (parts + visibleCommits.map { "\(shortSHA($0.id)) \($0.subject)" }).joined(separator: ", ")
   }
 
+  private let previewLimit = 5
+
   private var rowBackground: Color {
     if isExpanded {
       return theme.expandedFill
@@ -715,13 +642,15 @@ private struct ReviewCardRow: View {
     VStack(alignment: .leading, spacing: 0) {
       HStack(alignment: .top, spacing: 0) {
         leadingControl
-          .frame(width: 36, height: 34)
+          .frame(width: 31, height: 47)
+          .padding(.leading, -8)
 
         Button(action: onToggleExpand) {
-          VStack(alignment: .leading, spacing: 4) {
+          VStack(alignment: .leading, spacing: 8) {
             topLine
             branchAndAccountLine
-            commitsList
+            // Expanded multi-commit reviews already list each subject with its full ID.
+            if !isExpanded || visibleCommits.count == 1 { commitsList }
             if case .history(let entry) = mode {
               let meta = OutcomeMeta(entry: entry)
               if let detail = meta.detail, !detail.isEmpty {
@@ -730,27 +659,24 @@ private struct ReviewCardRow: View {
               }
             }
           }
-          .padding(.top, 9)
-          .padding(.bottom, 9)
-          .padding(.trailing, 10)
+          .padding(.vertical, 15)
           .frame(maxWidth: .infinity, alignment: .leading)
           .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .help(isExpanded ? "Collapse details" : "Show details and full commit IDs")
         .accessibilityLabel(accessibilitySummary)
         .accessibilityHint(isExpanded ? "Collapse full commit details" : "Expand full commit details")
       }
 
       if isExpanded {
         expandedDetails
-          .padding(.leading, 36)
-          .padding(.trailing, 12)
+          .padding(.leading, 23)
           .padding(.bottom, 10)
           .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
       }
     }
-    // The list clips the outer corners. Interior edges meet the divider squarely.
-    .background { Rectangle().fill(rowBackground) }
+    .background { Rectangle().fill(rowBackground).padding(.horizontal, -NodPopover.contentInset) }
     .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovering)
     .onHover { hovering in
       isHovering = hovering
@@ -763,12 +689,12 @@ private struct ReviewCardRow: View {
     case .pending(let selected, let interactive, let onToggle):
       Button(action: onToggle) {
         ZStack {
-          RoundedRectangle(cornerRadius: 5, style: .continuous)
-            .fill(selected ? theme.checkboxFill : Color.clear)
-            .frame(width: 16, height: 16)
+          RoundedRectangle(cornerRadius: 4, style: .circular)
+            .fill(selected ? theme.accentInk : Color.clear)
+            .frame(width: 15, height: 15)
             .overlay(
-              RoundedRectangle(cornerRadius: 5, style: .continuous)
-                .strokeBorder(selected ? Color.clear : theme.checkboxBorder, lineWidth: 1.5)
+              RoundedRectangle(cornerRadius: 4, style: .circular)
+                .strokeBorder(selected ? Color.clear : theme.checkboxBorder, lineWidth: 1)
             )
 
           Image(systemName: "checkmark")
@@ -781,7 +707,7 @@ private struct ReviewCardRow: View {
               value: selected
             )
         }
-        .frame(width: 36, height: 34)
+        .frame(width: 31, height: 47)
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
@@ -795,48 +721,44 @@ private struct ReviewCardRow: View {
       Image(systemName: meta.symbol)
         .font(.system(size: 14, weight: .medium))
         .foregroundStyle(theme.color(for: meta.kind))
-        .frame(width: 36, height: 34)
+        .frame(width: 31, height: 47)
         .accessibilityHidden(true)
     }
   }
 
   private var topLine: some View {
-    HStack(alignment: .firstTextBaseline, spacing: 6) {
+    HStack(alignment: .firstTextBaseline, spacing: 7) {
       repoTitle
-        .layoutPriority(1)
-
-      Spacer(minLength: 6)
-
+      Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+        .font(.system(size: 10, weight: .medium))
+        .foregroundStyle(theme.mutedText)
+        .opacity(isExpanded || isHovering || !preferences.showHashes ? 1 : 0)
+      Spacer(minLength: 0)
       if case .history(let entry) = mode {
         let meta = OutcomeMeta(entry: entry)
-        Text(meta.badgeTitle)
-          .font(.system(size: 11, weight: .semibold))
-          .foregroundStyle(theme.color(for: meta.kind))
-          .fixedSize()
+        Text(entry.date, style: .time).foregroundStyle(theme.mutedText)
+        Text(meta.badgeTitle).foregroundStyle(theme.color(for: meta.kind))
+      } else {
+        Text(isNewBranch ? "New branch" : "Fast-forward")
+          .foregroundStyle(isNewBranch ? theme.warnInk : theme.mutedText)
       }
-
-      Image(systemName: "chevron.right")
-        .font(.system(size: 10, weight: .semibold))
-        .foregroundStyle(theme.mutedText)
-        .rotationEffect(.degrees(isExpanded ? 90 : 0))
-        .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.8), value: isExpanded)
-        .frame(width: 12)
     }
+    .font(.system(size: 11.5))
   }
 
   private var repoTitle: some View {
     Group {
       if let owner = repoParts.owner {
         Text("\(owner)/")
-          .font(.system(size: 12.5, weight: .medium))
+          .font(.system(size: 14))
           .foregroundStyle(theme.mutedText)
           + Text(repoParts.name)
-          .font(.system(size: 13.5, weight: .semibold))
-          .foregroundStyle(.primary)
+          .font(.system(size: 14, weight: .semibold))
+          .foregroundStyle(theme.titleText)
       } else {
         Text(repoParts.name)
-          .font(.system(size: 13.5, weight: .semibold))
-          .foregroundStyle(.primary)
+          .font(.system(size: 14, weight: .semibold))
+          .foregroundStyle(theme.titleText)
       }
     }
     .tracking(-0.25)
@@ -844,94 +766,66 @@ private struct ReviewCardRow: View {
   }
 
   private var branchAndAccountLine: some View {
-    VStack(alignment: .leading, spacing: 3) {
-      HStack(spacing: 5) {
-        Image(systemName: "arrow.triangle.branch")
-          .font(.system(size: 10.5, weight: .medium))
-          .foregroundStyle(theme.mutedText)
-
-        Text(review.request.branch)
-          .font(.system(size: 11.5, weight: .regular, design: .monospaced))
-          .foregroundStyle(theme.subText)
-          .fixedSize(horizontal: false, vertical: true)
-
-        Image(systemName: "arrow.right")
-          .font(.system(size: 9.5, weight: .semibold))
-          .foregroundStyle(theme.mutedText)
-
-        Text("origin/\(review.request.branch)")
-          .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-          .foregroundStyle(theme.accentInk)
-          .fixedSize(horizontal: false, vertical: true)
+    let local = Label(review.request.branch, systemImage: "arrow.triangle.branch")
+    let remote = Text("origin/" + review.request.branch).foregroundStyle(theme.branch)
+    return ViewThatFits(in: .horizontal) {
+      HStack(alignment: .firstTextBaseline, spacing: 6) {
+        Image(systemName: "arrow.triangle.branch").foregroundStyle(theme.branch)
+        Text(review.request.branch).foregroundStyle(theme.mutedText)
+        Image(systemName: "arrow.right").foregroundStyle(theme.mutedText)
+        remote
+        Spacer(minLength: 0)
+        if showAccount { accountLabel }
       }
-
-      HStack(spacing: 6) {
-        HStack(spacing: 3.5) {
-          Image(systemName: "checkmark.seal.fill")
-            .font(.system(size: 10))
-            .foregroundStyle(theme.okInk)
-          Text(formattedAccount(review.account))
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(theme.subText)
+      VStack(alignment: .leading, spacing: 5) {
+        local.foregroundStyle(theme.mutedText)
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+          Image(systemName: "arrow.right").foregroundStyle(theme.mutedText)
+          remote
         }
-
-        Text("·")
-          .font(.system(size: 11))
-          .foregroundStyle(theme.mutedText)
-
-        if isNewBranch {
-          HStack(spacing: 3) {
-            Image(systemName: "sparkles")
-              .font(.system(size: 9.5, weight: .semibold))
-            Text("New branch")
-              .font(.system(size: 11, weight: .medium))
-          }
-          .foregroundStyle(theme.accentInk)
-        } else {
-          HStack(spacing: 3) {
-            Image(systemName: "forward.fill")
-              .font(.system(size: 8.5, weight: .semibold))
-            Text("Fast-forward")
-              .font(.system(size: 11))
-          }
-          .foregroundStyle(theme.mutedText)
-        }
-
-        if case .history(let entry) = mode {
-          Spacer(minLength: 4)
-          Text(entry.date.formatted(date: .omitted, time: .shortened))
-            .font(.system(size: 10.5))
-            .monospacedDigit()
-            .foregroundStyle(theme.mutedText)
-        } else if visibleCommits.count > 1 {
-          Text("·")
-            .font(.system(size: 11))
-            .foregroundStyle(theme.mutedText)
-          Text(commitCount(visibleCommits.count))
-            .font(.system(size: 11))
-            .foregroundStyle(theme.mutedText)
-        }
+        if showAccount { accountLabel }
       }
+    }
+    .font(.system(size: 11.5, design: .monospaced))
+    .fixedSize(horizontal: false, vertical: true)
+  }
+
+  private var accountLabel: some View {
+    HStack(alignment: .firstTextBaseline, spacing: 6) {
+      Image(systemName: "checkmark.shield").foregroundStyle(theme.okInk)
+      Text(formattedAccount(review.account)).foregroundStyle(theme.subText)
     }
   }
 
   private var commitsList: some View {
-    VStack(alignment: .leading, spacing: 3) {
-      ForEach(Array(visibleCommits.enumerated()), id: \.offset) { _, commit in
+    VStack(alignment: .leading, spacing: 8) {
+      ForEach(visibleCommits.prefix(previewLimit), id: \.id) { commit in
         HStack(alignment: .firstTextBaseline, spacing: 7) {
-          Text(shortSHA(commit.id))
-            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-            .foregroundStyle(theme.secondaryInk)
-            .fixedSize()
-
-          Text(commit.subject)
-            .font(.system(size: 12))
-            .foregroundStyle(theme.subText)
-            .fixedSize(horizontal: false, vertical: true)
+          Image(systemName: "circle")
+            .font(.system(size: 7))
+            .background {
+              HStack(spacing: 7) {
+                Rectangle().frame(width: 3, height: 1)
+                Rectangle().frame(width: 3, height: 1)
+              }.foregroundStyle(theme.mutedText)
+            }
+            .foregroundStyle(theme.mutedText)
+          Text(commit.subject).fixedSize(horizontal: false, vertical: true)
+          Spacer(minLength: 4)
+          if preferences.showHashes && !preferences.fullHashes {
+            Text(shortSHA(commit.id)).monospaced().foregroundStyle(theme.secondaryInk)
+          }
+        }
+        if preferences.showHashes && preferences.fullHashes {
+          Text(commit.id).monospaced().foregroundStyle(theme.secondaryInk).padding(.leading, 18)
         }
       }
+      if visibleCommits.count > previewLimit {
+        Text("Show \(visibleCommits.count - previewLimit) more commits…")
+          .foregroundStyle(theme.branch)
+      }
     }
-    .padding(.top, 1)
+    .font(.system(size: 12))
   }
 
   private func outcomeReasonBanner(detail: String, kind: OutcomeKind) -> some View {
@@ -1111,7 +1005,7 @@ private struct BusyProgressCard: View {
   let queuedOutsideCount: Int
   let preparingCount: Int
   let canCancel: Bool
-  let theme: HoneyTheme
+  let theme: AyuTheme
   let reduceMotion: Bool
   let onCancel: () -> Void
 
@@ -1125,31 +1019,36 @@ private struct BusyProgressCard: View {
 
   private var subtitleText: String {
     if queuedOutsideCount > 0 && preparingCount > 0 {
-      return "\(pushCount(queuedOutsideCount)) waiting separately · \(preparingCount) preparing."
+      return "\(requestCount(queuedOutsideCount)) waiting separately · \(preparingCount) preparing."
     }
     if queuedOutsideCount > 0 {
-      return "\(pushCount(queuedOutsideCount)) waiting separately."
+      return "\(requestCount(queuedOutsideCount)) waiting separately."
     }
     if preparingCount > 0 {
       return "\(preparingCount) incoming request\(preparingCount == 1 ? "" : "s") preparing."
     }
-    return "Only the pushes above are included."
+    return "Only the requests above are included."
   }
 
   var body: some View {
     VStack(spacing: 0) {
       HStack(spacing: 10) {
+        Button("Cancel", action: onCancel)
+          .buttonStyle(QuietPillButtonStyle(theme: theme, reduceMotion: reduceMotion))
+          .disabled(!canCancel)
+          .keyboardShortcut(canCancel ? .cancelAction : nil)
+          .help(canCancel ? "Cancel approval" : "This request is already underway and cannot be cancelled")
+
         Image(systemName: "touchid")
           .font(.system(size: 25, weight: .regular))
           .foregroundStyle(theme.accentInk)
           .opacity(reduceMotion ? 1.0 : (pulse ? 0.5 : 1.0))
-          .shadow(color: theme.accentInk.opacity(reduceMotion ? 0 : (pulse ? 0.55 : 0.08)), radius: 6)
           .frame(width: 28, height: 28)
 
         VStack(alignment: .leading, spacing: 2.5) {
           Text(titleText)
             .font(.system(size: 12.5, weight: .semibold))
-            .foregroundStyle(.primary)
+            .foregroundStyle(theme.titleText)
             .fixedSize(horizontal: false, vertical: true)
 
           Text(subtitleText)
@@ -1160,14 +1059,8 @@ private struct BusyProgressCard: View {
 
         Spacer(minLength: 6)
 
-        Button("Cancel", action: onCancel)
-          .buttonStyle(QuietPillButtonStyle(theme: theme, reduceMotion: reduceMotion))
-          .disabled(!canCancel)
-          .keyboardShortcut(canCancel ? .cancelAction : nil)
-          .help(canCancel ? "Cancel approval" : "Push is already underway and cannot be cancelled")
       }
-      .padding(.horizontal, 11)
-      .padding(.vertical, 10)
+      .padding(.bottom, 8)
 
       GeometryReader { proxy in
         let width = proxy.size.width
@@ -1176,7 +1069,7 @@ private struct BusyProgressCard: View {
           Rectangle()
             .fill(theme.hairline.opacity(0.6))
           Capsule()
-            .fill(theme.buttonGradient)
+            .fill(theme.accentInk)
             .frame(width: reduceMotion ? width : barWidth, height: 2.5)
             .offset(x: reduceMotion ? 0 : (sweep ? width : -barWidth))
         }
@@ -1184,12 +1077,6 @@ private struct BusyProgressCard: View {
       .frame(height: 2.5)
       .clipped()
     }
-    .background(theme.cardFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-    .overlay(
-      RoundedRectangle(cornerRadius: 11, style: .continuous)
-        .strokeBorder(theme.hairline, lineWidth: 1)
-    )
-    .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
     .onAppear {
       startAnimations()
     }
@@ -1220,7 +1107,7 @@ private struct BusyProgressCard: View {
 
 private struct PreparingBanner: View {
   let count: Int
-  let theme: HoneyTheme
+  let theme: AyuTheme
   let reduceMotion: Bool
 
   var body: some View {
@@ -1235,7 +1122,7 @@ private struct PreparingBanner: View {
           .tint(theme.accentInk)
       }
 
-      Text(count == 1 ? "Preparing 1 incoming push request…" : "Preparing \(count) incoming push requests…")
+      Text(count == 1 ? "Preparing 1 incoming request…" : "Preparing \(count) incoming requests…")
         .font(.system(size: 11.5, weight: .medium))
         .foregroundStyle(theme.subText)
 
@@ -1265,7 +1152,7 @@ private extension StatusTone {
 private struct StatusNoticeBanner: View {
   let message: String
   let tone: StatusTone
-  let theme: HoneyTheme
+  let theme: AyuTheme
   let onDismiss: () -> Void
 
   private var tint: Color {
@@ -1312,7 +1199,7 @@ private struct StatusNoticeBanner: View {
 
 private struct EmptyStateSeal: View {
   let history: Bool
-  let theme: HoneyTheme
+  let theme: AyuTheme
   let reduceMotion: Bool
 
   @ViewState private var appeared = false
@@ -1375,169 +1262,80 @@ private struct AdaptiveScrollView<Content: View>: View {
     ViewThatFits(in: .vertical) {
       content().fixedSize(horizontal: false, vertical: true)
       ScrollView(.vertical) { content() }
+        .scrollIndicatorsFlash(onAppear: true)
         .frame(height: maxHeight)
     }
-    .frame(maxHeight: maxHeight)
+    .frame(maxHeight: maxHeight, alignment: .top)
   }
 }
 
 // MARK: - Button Styles
 
-private struct HoneyPrimaryButtonStyle: ButtonStyle {
-  let theme: HoneyTheme
-  let reduceMotion: Bool
+private struct RailStyle: ButtonStyle {
+  let selected: Bool
+  let destructive: Bool
 
   func makeBody(configuration: Configuration) -> some View {
-    StyleContent(configuration: configuration, theme: theme, reduceMotion: reduceMotion)
+    Content(configuration: configuration, selected: selected, destructive: destructive)
   }
 
-  private struct StyleContent: View {
+  private struct Content: View {
     let configuration: Configuration
-    let theme: HoneyTheme
-    let reduceMotion: Bool
-
-    @Environment(\.isEnabled) private var isEnabled
-    @ViewState private var isHovering = false
+    let selected: Bool
+    let destructive: Bool
+    private let theme = AyuTheme()
+    @Environment(\.isEnabled) private var enabled
+    @ViewState private var hovering = false
 
     var body: some View {
+      let highlight = destructive ? theme.badInk : theme.accentInk
+      let active = hovering && enabled
       configuration.label
-        .font(.system(size: 13, weight: .semibold))
-        .tracking(-0.1)
-        .foregroundStyle(theme.buttonText)
-        .frame(maxWidth: .infinity)
-        .frame(height: 36)
+        .foregroundStyle(selected || (destructive && active) ? highlight : active ? theme.subText : theme.mutedText)
         .background(
-          RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .fill(theme.buttonGradient)
-            .overlay {
-              RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color.white.opacity(isHovering && isEnabled ? 0.12 : 0))
-            }
+          selected ? theme.accentInk.opacity(0.15) : active ? theme.controlFill : Color.clear,
+          in: RoundedRectangle(cornerRadius: 8)
         )
-        .overlay(
-          RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .strokeBorder(
-              LinearGradient(
-                colors: [Color.white.opacity(0.45), Color.white.opacity(0.06)],
-                startPoint: .top,
-                endPoint: .bottom
-              ),
-              lineWidth: 1
-            )
-        )
-        .shadow(color: theme.honeyStart.opacity(isEnabled ? 0.18 : 0), radius: 6, y: 2)
-        .opacity(isEnabled ? 1.0 : 0.42)
-        .scaleEffect(!reduceMotion && configuration.isPressed && isEnabled ? 0.985 : 1.0)
-        .offset(y: !reduceMotion && configuration.isPressed && isEnabled ? 0.5 : 0)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovering)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.1), value: configuration.isPressed)
-        .onHover { isHovering = $0 }
+        .opacity(!enabled ? 0.42 : configuration.isPressed ? 0.7 : 1)
+        .onHover { hovering = $0 }
     }
   }
 }
 
-private struct SecondaryActionButtonStyle: ButtonStyle {
-  let theme: HoneyTheme
-  let destructiveHover: Bool
-  let reduceMotion: Bool
-
+struct ActionStyle: ButtonStyle {
+  let fill: Color
+  let ink: Color
   func makeBody(configuration: Configuration) -> some View {
-    StyleContent(
-      configuration: configuration,
-      theme: theme,
-      destructiveHover: destructiveHover,
-      reduceMotion: reduceMotion
-    )
+    Content(configuration: configuration, fill: fill, ink: ink)
   }
 
-  private struct StyleContent: View {
+  private struct Content: View {
     let configuration: Configuration
-    let theme: HoneyTheme
-    let destructiveHover: Bool
-    let reduceMotion: Bool
-
-    @Environment(\.isEnabled) private var isEnabled
-    @ViewState private var isHovering = false
-
-    private var background: Color {
-      if isHovering && isEnabled {
-        return destructiveHover ? theme.badInk.opacity(0.16) : theme.controlHoverFill
-      }
-      return theme.controlFill
-    }
-
-    private var foreground: Color {
-      if isHovering && isEnabled && destructiveHover {
-        return theme.badInk
-      }
-      return .primary
-    }
+    let fill: Color
+    let ink: Color
+    @Environment(\.isEnabled) private var enabled
+    @ViewState private var hovering = false
 
     var body: some View {
       configuration.label
-        .font(.system(size: 13, weight: .semibold))
-        .tracking(-0.1)
-        .foregroundStyle(foreground)
-        .frame(maxWidth: .infinity)
-        .frame(height: 36)
-        .background(background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-          RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .strokeBorder(
-              isHovering && isEnabled && destructiveHover ? theme.badInk.opacity(0.32) : theme.hairline,
-              lineWidth: 1
-            )
-        )
-        .opacity(isEnabled ? 1.0 : 0.42)
-        .scaleEffect(!reduceMotion && configuration.isPressed && isEnabled ? 0.985 : 1.0)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovering)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.1), value: configuration.isPressed)
-        .onHover { isHovering = $0 }
-    }
-  }
-}
-
-private struct DestructiveActionButtonStyle: ButtonStyle {
-  let theme: HoneyTheme
-  let reduceMotion: Bool
-
-  func makeBody(configuration: Configuration) -> some View {
-    StyleContent(configuration: configuration, theme: theme, reduceMotion: reduceMotion)
-  }
-
-  private struct StyleContent: View {
-    let configuration: Configuration
-    let theme: HoneyTheme
-    let reduceMotion: Bool
-
-    @Environment(\.isEnabled) private var isEnabled
-    @ViewState private var isHovering = false
-
-    var body: some View {
-      configuration.label
-        .font(.system(size: 13, weight: .semibold))
-        .tracking(-0.1)
-        .foregroundStyle(theme.destructiveButtonText)
-        .frame(maxWidth: .infinity)
-        .frame(height: 36)
-        .background(
-          RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .fill(theme.badInk)
-            .overlay {
-              RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color.white.opacity(isHovering && isEnabled ? 0.12 : 0))
-            }
-        )
-        .opacity(isEnabled ? 1.0 : 0.42)
-        .scaleEffect(!reduceMotion && configuration.isPressed && isEnabled ? 0.985 : 1.0)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovering)
-        .onHover { isHovering = $0 }
+        .font(.system(size: 12, weight: .semibold))
+        .fixedSize()
+        .padding(.horizontal, 12)
+        .frame(height: 32)
+        .foregroundStyle(ink)
+        .contentShape(Rectangle())
+        .background(fill, in: RoundedRectangle(cornerRadius: 7))
+        .overlay {
+          RoundedRectangle(cornerRadius: 7).fill(.white.opacity(enabled && hovering ? 0.08 : 0)).allowsHitTesting(false)
+        }
+        .opacity(!enabled ? 0.42 : configuration.isPressed ? 0.75 : 1)
+        .onHover { hovering = $0 }
     }
   }
 }
 
 private struct QuietPillButtonStyle: ButtonStyle {
-  let theme: HoneyTheme
+  let theme: AyuTheme
   let reduceMotion: Bool
 
   func makeBody(configuration: Configuration) -> some View {
@@ -1546,7 +1344,7 @@ private struct QuietPillButtonStyle: ButtonStyle {
 
   private struct StyleContent: View {
     let configuration: Configuration
-    let theme: HoneyTheme
+    let theme: AyuTheme
     let reduceMotion: Bool
 
     @Environment(\.isEnabled) private var isEnabled
@@ -1575,7 +1373,7 @@ private struct QuietPillButtonStyle: ButtonStyle {
 }
 
 private struct AccentTextButtonStyle: ButtonStyle {
-  let theme: HoneyTheme
+  let theme: AyuTheme
   let reduceMotion: Bool
 
   func makeBody(configuration: Configuration) -> some View {
@@ -1584,7 +1382,7 @@ private struct AccentTextButtonStyle: ButtonStyle {
 
   private struct StyleContent: View {
     let configuration: Configuration
-    let theme: HoneyTheme
+    let theme: AyuTheme
     let reduceMotion: Bool
 
     @ViewState private var isHovering = false
@@ -1607,46 +1405,10 @@ private struct AccentTextButtonStyle: ButtonStyle {
   }
 }
 
-private struct FooterUtilityButtonStyle: ButtonStyle {
-  let theme: HoneyTheme
-  let accented: Bool
-  let reduceMotion: Bool
-
-  func makeBody(configuration: Configuration) -> some View {
-    StyleContent(configuration: configuration, theme: theme, accented: accented, reduceMotion: reduceMotion)
-  }
-
-  private struct StyleContent: View {
-    let configuration: Configuration
-    let theme: HoneyTheme
-    let accented: Bool
-    let reduceMotion: Bool
-
-    @Environment(\.isEnabled) private var isEnabled
-    @ViewState private var isHovering = false
-
-    var body: some View {
-      configuration.label
-        .font(.system(size: 11.5, weight: .medium))
-        .foregroundStyle(accented ? theme.accentInk : (isHovering && isEnabled ? Color.primary : theme.mutedText))
-        .padding(.horizontal, 7)
-        .padding(.vertical, 4)
-        .background(
-          isHovering && isEnabled ? theme.controlFill : Color.clear,
-          in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-        )
-        .opacity(isEnabled ? (configuration.isPressed ? 0.7 : 1.0) : 0.45)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHovering)
-        .onHover { isHovering = $0 }
-    }
-  }
-}
-
-// MARK: - Supporting Models & Honey Theme
-
 enum PopoverTab: Equatable {
   case queue
   case history
+  case settings
 }
 
 private enum OutcomeKind: Equatable {
@@ -1669,22 +1431,22 @@ private struct OutcomeMeta: Equatable {
     case .pushed:
       kind = .pushed
       badgeTitle = "Pushed"
-      headlineSingle = "1 push completed"
-      headlinePlural = "pushes completed"
+      headlineSingle = "1 request completed"
+      headlinePlural = "requests completed"
       symbol = "checkmark.circle.fill"
       detail = nil
     case .denied:
       kind = .denied
       badgeTitle = "Denied"
-      headlineSingle = "1 push denied"
-      headlinePlural = "pushes denied"
+      headlineSingle = "1 request denied"
+      headlinePlural = "requests denied"
       symbol = "xmark.circle.fill"
       detail = nil
     case .failed(let message):
       kind = .failed
       badgeTitle = "Failed"
-      headlineSingle = "Push failed"
-      headlinePlural = "pushes failed"
+      headlineSingle = "Request failed"
+      headlinePlural = "requests failed"
       symbol = "exclamationmark.triangle.fill"
       detail = message
     case .unknown(let message):
@@ -1698,90 +1460,29 @@ private struct OutcomeMeta: Equatable {
   }
 }
 
-private struct HoneyTheme {
-  let colorScheme: ColorScheme
+struct AyuTheme {
+  let outline = Color(hex: 0x2F3137)
+  let footer = Color(hex: 0x0C0F15)
+  let rail = Color(hex: 0x080B10)
+  let cardFill = Color(hex: 0x0D1017)
+  let cardHoverFill = Color(hex: 0x151A23)
+  let expandedFill = Color(hex: 0x121821)
+  let hairline = Color(hex: 0x262C37)
+  let mutedText = Color(hex: 0x929EB1)
+  let titleText = Color(hex: 0xD2D1CC)
+  let subText = Color(hex: 0xBFBDB6)
+  let accentInk = Color(hex: 0xFFB454)
+  let secondaryInk = Color(hex: 0xD2A6FF)
+  let branch = Color(hex: 0x59C2FF)
+  let okInk = Color(hex: 0xAAD94C)
+  let warnInk = Color(hex: 0xFF8F40)
+  let badInk = Color(hex: 0xF07178)
+  let buttonText = Color(hex: 0x0B0E14)
+  let controlFill = Color(hex: 0x232A34)
+  let controlHoverFill = Color(hex: 0x323A48)
+  let checkboxBorder = Color(hex: 0x677283)
 
-  private var isDark: Bool {
-    colorScheme == .dark
-  }
-
-  let honeyStart = Color(hex: 0xFF8122)
-  let honeyEnd = Color(hex: 0xFFDB00)
-  let buttonText = Color(hex: 0x10131E)
-
-  var buttonGradient: LinearGradient {
-    LinearGradient(
-      colors: [honeyStart, honeyEnd],
-      startPoint: .topLeading,
-      endPoint: .bottomTrailing
-    )
-  }
-
-  var checkboxFill: Color {
-    honeyStart
-  }
-
-  var accentInk: Color {
-    isDark ? Color(hex: 0xFFCD37) : Color(hex: 0x8C5405)
-  }
-
-  var secondaryInk: Color {
-    isDark ? Color(hex: 0xFF9356) : Color(hex: 0xA13B13)
-  }
-
-  var okInk: Color {
-    isDark ? Color(hex: 0x70E8B6) : Color(hex: 0x007557)
-  }
-
-  var badInk: Color {
-    isDark ? Color(hex: 0xFF9298) : Color(hex: 0xBA293A)
-  }
-
-  var warnInk: Color {
-    isDark ? Color(hex: 0xFFB84D) : Color(hex: 0x9C5600)
-  }
-
-  var destructiveButtonText: Color {
-    isDark ? Color(hex: 0x1D1115) : Color.white
-  }
-
-  var subText: Color {
-    isDark ? Color(hex: 0xE1E4EE) : Color(hex: 0x343C49)
-  }
-
-  var mutedText: Color {
-    isDark ? Color(hex: 0xAEB7C9) : Color(hex: 0x546071)
-  }
-
-  var cardFill: Color {
-    isDark ? Color.white.opacity(0.05) : Color(hex: 0x142042).opacity(0.04)
-  }
-
-  var cardHoverFill: Color {
-    isDark ? Color.white.opacity(0.08) : Color(hex: 0x142042).opacity(0.07)
-  }
-
-  var expandedFill: Color {
-    isDark ? Color.black.opacity(0.18) : Color.white.opacity(0.74)
-  }
-
-  var controlFill: Color {
-    isDark ? Color.white.opacity(0.085) : Color(hex: 0x192337).opacity(0.07)
-  }
-
-  var controlHoverFill: Color {
-    isDark ? Color.white.opacity(0.145) : Color(hex: 0x192337).opacity(0.12)
-  }
-
-  var hairline: Color {
-    isDark ? Color.white.opacity(0.11) : Color(hex: 0x19243A).opacity(0.12)
-  }
-
-  var checkboxBorder: Color {
-    isDark ? Color(hex: 0x9DA6B9) : Color(hex: 0x626E80)
-  }
-
-  func color(for kind: OutcomeKind) -> Color {
+  fileprivate func color(for kind: OutcomeKind) -> Color {
     switch kind {
     case .pushed: return okInk
     case .denied, .failed: return badInk
@@ -1801,8 +1502,8 @@ private extension Color {
 
 // MARK: - Formatting Helpers
 
-private func pushCount(_ count: Int) -> String {
-  "\(count) \(count == 1 ? "push" : "pushes")"
+private func requestCount(_ count: Int) -> String {
+  "\(count) \(count == 1 ? "request" : "requests")"
 }
 
 private func commitCount(_ count: Int) -> String {
@@ -1821,4 +1522,4 @@ private func formattedAccount(_ account: String) -> String {
 
 // Select the SwiftUI property wrapper explicitly. The standalone Command Line
 // Tools ship State<Value> but may omit the macOS 27 @State macro plugin.
-private typealias ViewState<Value> = SwiftUI.State<Value>
+typealias ViewState<Value> = SwiftUI.State<Value>

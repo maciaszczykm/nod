@@ -6,7 +6,7 @@ import Testing
 @MainActor
 struct AppTests {
   @Test func newReviewsOpenOnlyAClosedPopover() throws {
-    let model = AppModel(demo: false)
+    let model = AppModel(demo: false, defaults: nil)
     let reviews = AppModel(demo: true).queue.pending
     var openings = [Int]()
     model.onReviewReady = { [weak model] in
@@ -88,13 +88,39 @@ struct AppTests {
     #expect(model.queue.history.isEmpty)
   }
 
+  @Test func preferencesAreIsolatedAndAutoOpenIsOptional() throws {
+    let name = "NodTests-" + UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: name))
+    defer { defaults.removePersistentDomain(forName: name) }
+    let live = AppModel(demo: false, defaults: defaults)
+    live.preferences.autoOpen = false
+    live.preferences.showHashes = false
+    let restored = AppModel(demo: false, defaults: defaults)
+    #expect(!restored.preferences.showHashes)
+    restored.onReviewReady = { Issue.record("Opened with automatic opening disabled") }
+    let demo = AppModel(demo: true, defaults: defaults)
+    #expect(demo.preferences.autoOpen && demo.preferences.showHashes)
+    demo.preferences.fullHashes = true
+    #expect(!Preferences(defaults: defaults).fullHashes)
+    #expect(restored.enqueuePrepared(demo.queue.pending[0], ticketID: UUID()))
+    #expect(restored.queue.pending.count == 1)
+    #expect(restored.hasNewReviewsWhileClosed)
+    restored.visible = true
+    #expect(!restored.hasNewReviewsWhileClosed)
+    restored.visible = false
+    #expect(!restored.hasNewReviewsWhileClosed)
+    #expect(restored.enqueuePrepared(demo.queue.pending[1], ticketID: UUID()))
+    #expect(restored.hasNewReviewsWhileClosed)
+    #expect(restored.queue.selected == [demo.queue.pending[0].id])
+  }
+
   @Test func nativeLayout() throws {
     let model = AppModel(demo: true)
     for scheme in [ColorScheme.light, .dark] {
       let view = NodPopover(model: model).environment(\.colorScheme, scheme)
       let renderer = ImageRenderer(content: view)
       let image = try #require(renderer.cgImage)
-      #expect(image.width == 418)
+      #expect(image.width == 600)
       #expect(image.height >= 320 && image.height <= 640)
     }
   }

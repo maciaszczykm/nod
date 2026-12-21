@@ -7,7 +7,7 @@ enum Snapshots {
   static func write(_ args: [String]) throws {
     let options = Set(args.dropFirst(2))
     guard args.count >= 2, !args[1].hasPrefix("--"),
-      options.isSubset(of: ["--sample", "--dark", "--light", "--partial", "--waiting"])
+      options.isSubset(of: ["--sample", "--dark", "--light", "--partial", "--waiting", "--settings"])
     else {
       throw CocoaError(.fileWriteInvalidFileName)
     }
@@ -34,11 +34,9 @@ enum Snapshots {
     if options.contains("--partial") { model.toggle(model.queue.pending[1].id) }
     if options.contains("--waiting") { model.approve() }
     defer { model.cancel() }
-    let light = options.contains("--light")
-    let view = NodPopover(model: model)
-      .environment(\.colorScheme, light ? .light : .dark)
-      .background(light ? Color(white: 0.97) : Color(red: 0.14, green: 0.16, blue: 0.20))
-      .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+    // The live panel owns its outline and corners in both system appearances.
+    let view = NodPopover(model: model, initialTab: options.contains("--settings") ? .settings : .queue)
+      .environment(\.colorScheme, options.contains("--light") ? .light : .dark)
     try render(view, to: url)
   }
 

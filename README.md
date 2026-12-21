@@ -6,7 +6,7 @@ Review GitHub pushes in the macOS menu bar. A terminal or coding agent submits a
 Choose one or more requests, check the commits, then approve the selection with Touch ID.
 
 <p align="center">
-  <img src="assets/demo.png" width="418" alt="Nod reviewing three fictional requests and approving two of them">
+  <img src="assets/demo.png" width="600" alt="Nod reviewing three fictional requests and approving two of them">
 </p>
 
 ## Try it locally
@@ -20,7 +20,8 @@ open -n .build/app/Nod.app --args --demo
 ```
 
 The demo uses fictional requests. It never opens the inbox, connects to GitHub or asks for a fingerprint.
-Try deselecting a request, approving the rest and opening History. Quit the demo before starting a live session.
+Try deselecting a request, approving the rest and opening Activity. The plus button adds another sample.
+Use the power button at the bottom of the sidebar to quit the demo before starting a live session.
 
 ## Use it
 
@@ -49,15 +50,24 @@ read remote branches before presenting the request.
   <img src="assets/menubar.png" width="240" alt="Nod idle and with three requests in light and dark menu bars">
 </p>
 
-When a new request is ready for review, Nod opens Queue automatically if the popover
-is closed. You can reopen it from the menu bar to review the account, repository, branch
-and outgoing commits. History shows your decisions for this session. The numbers beside
-each tab show how many requests it contains. The popover fits the visible tab and scrolls
-long lists. Each row shows the verified GitHub account. Select one account per approval.
-When the queue empties, it shows the latest batch until you clear History or quit.
-Click a row for full commit IDs. New arrivals stay outside a selection you're reviewing.
+The popover uses an [Ayu Dark](https://github.com/ayu-theme/ayu-colors) palette in both macOS appearances.
+Inbox opens automatically by default when a request is ready and the popover is closed.
+Review the repository, destination and outgoing commits. The footer shows the verified
+GitHub account and selection totals. When requests span accounts, check the account on
+each row and select one account per approval. Activity shows your decisions for this session.
+When the inbox empties, it shows the latest batch until you clear Activity or quit.
+
+If automatic opening is off, opening Nod manually after a new arrival takes you to Inbox.
+Settings controls automatic opening, launch at login and whether the list shows short,
+full or hidden commit IDs. Launch at login is opt-in. Demo settings last only for the
+session and never change login items. Use the sidebar power button or ⌘Q to quit Nod.
+
+Use ⌘1 for Inbox, ⌘2 for Activity and ⌘, for Settings. Escape returns to Inbox from either view.
+Quitting with pending requests asks for confirmation because it denies them.
+
+Each row previews up to five commits. Click the row for the full list and commit IDs. New arrivals stay outside a selection you're reviewing.
 A batch needs one Touch ID confirmation and runs sequentially. A failure stops the batch.
-Earlier successful pushes remain on GitHub. History lasts until you quit or clear it.
+Earlier successful pushes remain on GitHub. Activity lasts until you quit or clear it.
 
 ## Supported pushes
 
@@ -157,7 +167,7 @@ Run `just` for the full list. The recipes use a separate copy in `.build/app`.
 | `just test` | Run Swift and Python tests against local fixtures |
 | `just format` / `just lint` | Apply or check the Swift style |
 | `just security` | Run local security checks and any installed scanners |
-| `just snapshot panel.png --light` | Render the sample queue, optionally with `--partial` or `--waiting` |
+| `just snapshot panel.png --dark` | Render the sample queue, optionally with `--partial`, `--waiting` or `--settings` |
 | `just assets` | Render the screenshot, animation, menu bar and social image with fictional data |
 | `just notes` / `just check-notes` | Read or validate [release notes](CHANGELOG.md) |
 | `just release 1.2.3` | Prepare a local universal zip and Homebrew cask after updating the version and notes |

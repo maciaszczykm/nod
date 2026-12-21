@@ -35,8 +35,8 @@ struct RiseMark: View {
 
 @main
 @MainActor
-final class Application: NSObject, NSApplicationDelegate, NSPopoverDelegate {
-  private let popover = NSPopover()
+final class Application: NSObject, NSApplicationDelegate {
+  private let panel = ReviewPanel()
   private var item: NSStatusItem!
   private var observations = Set<AnyCancellable>()
   private static let smokeTest = CommandLine.arguments.contains("--smoke-test")
@@ -65,7 +65,7 @@ final class Application: NSObject, NSApplicationDelegate, NSPopoverDelegate {
       }
       let model = AppModel(demo: true)
       let renderer = ImageRenderer(content: NodPopover(model: model))
-      guard let image = renderer.cgImage, image.width == 418, image.height >= 400,
+      guard let image = renderer.cgImage, image.width == Int(NodPopover.width), image.height >= 300,
         let resources = Bundle.main.resourceURL,
         FileManager.default.isReadableFile(atPath: resources.appendingPathComponent("NodTemplate.svg").path),
         FileManager.default.isReadableFile(atPath: resources.appendingPathComponent("AppIcon.icns").path)
@@ -93,36 +93,34 @@ final class Application: NSObject, NSApplicationDelegate, NSPopoverDelegate {
       button.target = self
       button.action = #selector(toggle)
     }
-    popover.behavior = .transient
-    popover.delegate = self
-    popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    panel.onClose = { [weak self] in self?.model.visible = false }
     model.$queue.combineLatest(model.$preparing, model.$status).sink { [weak self] queue, count, status in
       guard let self, let button = self.item.button else { return }
       let pending = queue.pending.count
       let label = pending > 0 ? String(pending) : count > 0 ? "…" : ""
       button.title = (button.image == nil ? "Nod" : "") + (label.isEmpty ? "" : " " + label)
       button.toolTip = status.isEmpty ? "Nod · \(pending) pending" : status
-      button.setAccessibilityLabel("Nod, \(pending) pending pushes")
+      button.setAccessibilityLabel("Nod, \(pending) pending requests")
     }.store(in: &observations)
     model.$busy.sink { [weak self] busy in
-      self?.popover.behavior = busy ? .applicationDefined : .transient
+      self?.panel.staysOpen = busy
     }.store(in: &observations)
-    model.onReviewReady = { [weak self] in self?.showPopover(forNewRequest: true) }
+    model.onReviewReady = { [weak self] in self?.showPopover() }
     model.start()
-    if model.demo { showPopover(forNewRequest: true) }
+    if model.demo { showPopover() }
     if Self.smokeTest {
       Task { @MainActor in
         try? await Task.sleep(for: .milliseconds(750))
-        let size = popover.contentViewController?.view.bounds.size ?? .zero
+        let size = panel.frame.size
         let icon = item.button?.image?.isTemplate == true
         let auth = LAContext()
         let capable =
           auth.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: nil)
           && auth.biometryType == .touchID
-        print("Menu template \(icon), popover \(popover.isShown), size \(size), Touch ID available \(capable)")
+        print("Menu template \(icon), popover \(panel.isVisible), size \(size), Touch ID available \(capable)")
         let ok =
-          model.demo && model.queue.pending.count == 3 && icon && popover.isShown
-          && size.width >= 410 && size.height >= 400
+          model.demo && model.queue.pending.count == 3 && icon && panel.isVisible
+          && size.width >= NodPopover.width && size.height >= 300
         if !ok { exit(EXIT_FAILURE) }
         NSApp.terminate(nil)
       }
@@ -130,6 +128,15 @@ final class Application: NSObject, NSApplicationDelegate, NSPopoverDelegate {
   }
 
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    guard model.canQuit else { return .terminateCancel }
+    if !model.queue.pending.isEmpty && !Self.smokeTest {
+      let alert = NSAlert()
+      alert.messageText = "Quit Nod and deny pending requests?"
+      alert.informativeText = "All requests still pending when Nod quits will be denied."
+      alert.addButton(withTitle: "Keep Reviewing")
+      alert.addButton(withTitle: "Quit and Deny").hasDestructiveAction = true
+      guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+    }
     guard model.beginShutdown() else { return .terminateCancel }
     if model.demo { return .terminateNow }
     Task { @MainActor in
@@ -142,22 +149,18 @@ final class Application: NSObject, NSApplicationDelegate, NSPopoverDelegate {
   func applicationWillTerminate(_ notification: Notification) { model.stopHeartbeat() }
 
   @objc private func toggle() {
-    if popover.isShown { popover.performClose(nil); return }
+    if panel.isVisible { panel.dismiss(); return }
     showPopover()
   }
 
-  private func showPopover(forNewRequest: Bool = false) {
-    guard !popover.isShown, let button = item.button else { return }
-    // A previous session may have ended on History or a denial confirmation.
-    if forNewRequest || popover.contentViewController == nil {
-      let controller = NSHostingController(rootView: NodPopover(model: model))
-      controller.sizingOptions = [.preferredContentSize, .intrinsicContentSize]
-      popover.contentViewController = controller
+  private func showPopover() {
+    guard !panel.isVisible, let button = item.button else { return }
+    // New arrivals should open Inbox even when the user opted to open the popover manually.
+    if model.hasNewReviewsWhileClosed || !panel.hasContent {
+      panel.setContent(NodPopover(model: model))
     }
     model.visible = true
     NSApp.activate()
-    popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+    panel.show(below: button)
   }
-
-  func popoverDidClose(_ notification: Notification) { model.visible = false }
 }

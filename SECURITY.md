@@ -42,14 +42,14 @@ without resubmitting or cancelling when a bounded `wait_seconds` poll elapses.
   under `/private/tmp/nod-<uid>` is private to the Unix user. Other processes with that
   user's access can read requests, interfere with files or forge client results. Treat
   the app as the authority for decisions. Check the remote if the outcome is uncertain.
-- History is held in memory. Temporary files can survive interruptions. Stale requests
+- Activity is held in memory. Temporary files can survive interruptions. Stale requests
   are rejected on startup and unexpected content may be quarantined in the inbox.
   No authorization survives a restart. Closing the CLI or MCP server cannot recall a
   dispatched push. `nod_status` leaves small status-only `.result` files in place so
   repeated polls remain idempotent across MCP server restarts; if Nod exits unexpectedly
   after claiming a request or no record is found, `nod_status` fails closed to `unknown`.
-- Check every destination and commit. The user interface shows subjects and hashes.
-  It does not evaluate whether a patch is safe or contains sensitive data.
+- Check every destination and commit. Expand a row to inspect full commit IDs even when
+  inline hashes are hidden. Nod does not evaluate whether a patch is safe or contains sensitive data.
 - The release build uses an ad hoc signature and the hardened runtime. It is not
   notarized. The release workflow produces a zip and a separate cask with its SHA-256.
   Review the build and provenance before trusting a download.

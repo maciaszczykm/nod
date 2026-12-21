@@ -24,7 +24,8 @@ for (index, frame) in cycle.enumerated() {
   let canvas = CGContext(
     data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
     space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-  canvas.interpolationQuality = .high
+  // Bilinear sampling halves Retina frames without blurring adjacent divider pixels.
+  canvas.interpolationQuality = .low
   canvas.draw(frame, in: CGRect(x: 0, y: height - frame.height / 2, width: frame.width / 2, height: frame.height / 2))
   CGImageDestinationAddImage(
     file, canvas.makeImage()!,

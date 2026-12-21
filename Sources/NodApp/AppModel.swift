@@ -23,6 +23,12 @@ final class AppModel: ObservableObject {
   @Published private(set) var demo: Bool
   @Published private(set) var canCancel = false
 
+  private let defaults: UserDefaults?
+  @Published var demoLogin = false
+  @Published var preferences: Preferences {
+    didSet { if let defaults { preferences.save(to: defaults) } }
+  }
+
   private let broker = GitBroker()
   private var inbox: Inbox?
   private var tickets: [UUID: UUID] = [:]
@@ -32,12 +38,25 @@ final class AppModel: ObservableObject {
   private var listening: Task<Void, Never>?
   private var sampleIndex = 0
   var onReviewReady: (() -> Void)?
-  @Published var visible = false {
-    didSet { if visible { queue.sealSelection() } }
+  private var pendingAtClose = Set<UUID>()
+  var hasNewReviewsWhileClosed: Bool {
+    !visible && queue.pending.contains { !pendingAtClose.contains($0.id) }
   }
 
-  init(demo: Bool) {
+  @Published var visible = false {
+    didSet {
+      if visible {
+        queue.sealSelection()
+      } else {
+        pendingAtClose = Set(queue.pending.map(\.id))
+      }
+    }
+  }
+
+  init(demo: Bool, defaults: UserDefaults? = .standard) {
     self.demo = demo
+    self.defaults = demo ? nil : defaults
+    preferences = Preferences(defaults: self.defaults)
     if demo {
       for _ in 0..<3 { addDemo() }
     }
@@ -111,7 +130,7 @@ final class AppModel: ObservableObject {
     guard queue.enqueue(item) else { return false }
     tickets[item.id] = ticketID
     if !busy { report("") }
-    if !visible && !busy && !shuttingDown { onReviewReady?() }
+    if preferences.autoOpen && !visible && !busy && !shuttingDown { onReviewReady?() }
     return true
   }
 
@@ -149,7 +168,7 @@ final class AppModel: ObservableObject {
     guard !items.isEmpty else { return }
     guard Set(items.map { $0.account.lowercased() }).count == 1 else {
       queue.cancel()
-      report("Select pushes for one verified GitHub account at a time.", .warning)
+      report("Select requests for one verified GitHub account at a time.", .warning)
       return
     }
     let token = UUID()
@@ -284,9 +303,9 @@ final class AppModel: ObservableObject {
   func addDemo() {
     guard demo, queue.pending.count < 8 else { return }
     let examples = [
-      ("garden", "main", "Improve search for plant names", "d2a4f81"),
+      ("garden", "main", "Match searches without accents", "d2a4f81"),
       ("atlas-cli", "feat/export", "Add CSV export for saved views", "78e4b21"),
-      ("compass", "main", "Keep keyboard focus on the map", "fa912b5"),
+      ("compass", "fix/focus", "Keep keyboard focus on the map", "fa912b5"),
       ("website", "fix/nav", "Improve keyboard navigation", "39dea82"),
     ]
     let (repo, branch, subject, prefix) = examples[sampleIndex % examples.count]
@@ -294,10 +313,14 @@ final class AppModel: ObservableObject {
     let suffix = sampleIndex < examples.count ? "" : "-\(sampleIndex)"
     let request = PushRequest(repository: "example/\(repo)\(suffix)", branch: branch, head: sha)
     if visible || busy { queue.sealSelection() }
+    var commits = [Commit(id: sha, subject: subject)]
+    if repo == "garden" {
+      commits.append(Commit(id: "938f62b" + String(repeating: "0", count: 33), subject: "Index plant names"))
+    }
     queue.enqueue(
       Review(
-        request: request, account: "example", base: String(repeating: "0", count: 40),
-        commits: [Commit(id: sha, subject: subject)]))
+        request: request, account: "example", base: repo == "compass" ? nil : String(repeating: "0", count: 40),
+        commits: commits))
     sampleIndex += 1
   }
 }
