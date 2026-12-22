@@ -33,6 +33,8 @@ struct NodPopover: View {
     return model.demo ? 258 : 220
   }
 
+  private var minimumListHeight: CGFloat { minimumHeight - 57 }
+
   private var pendingReviews: [Review] {
     model.queue.pending
   }
@@ -305,6 +307,8 @@ struct NodPopover: View {
                   isExpanded: expandedQueueIDs.contains(review.id),
                   theme: theme,
                   reduceMotion: reduceMotion,
+                  // A lone short request shares the spare height above and below its content.
+                  minHeight: displayedQueueReviews.count == 1 ? minimumListHeight : 0,
                   onToggleExpand: {
                     toggleExpanded(review.id, in: &expandedQueueIDs)
                   }
@@ -324,7 +328,7 @@ struct NodPopover: View {
               value: displayedQueueReviews.map(\.id)
             )
           }
-          .frame(minHeight: minimumHeight - 57, alignment: .top)
+          .frame(minHeight: minimumListHeight, alignment: .top)
         }
         // Keep the action bar pinned even for a single short request.
         // The footer rule runs all the way from the rail to the outer stroke.
@@ -588,6 +592,7 @@ private struct ReviewCardRow: View {
   let isExpanded: Bool
   let theme: AyuTheme
   let reduceMotion: Bool
+  var minHeight: CGFloat = 0
   let onToggleExpand: () -> Void
 
   @ViewState private var isHovering = false
@@ -676,6 +681,7 @@ private struct ReviewCardRow: View {
           .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
       }
     }
+    .frame(minHeight: minHeight)
     .background { Rectangle().fill(rowBackground).padding(.horizontal, -NodPopover.contentInset) }
     .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isHovering)
     .onHover { hovering in

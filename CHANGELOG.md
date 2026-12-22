@@ -7,6 +7,7 @@
 - Open Inbox automatically when a new request is ready for review and the popover is closed.
 - Add an optional local stdio MCP server (`nod mcp`) with `nod_check`, `nod_push` and `nod_status` for asynchronous push review from coding agents.
 - Remove the popover arrow and system frame, and keep empty tabs as tall as Settings.
+- Center a lone short request so it has even space above and below.
 - Use neutral request wording across the interface. Touch ID prompts and results still name the push.
 - Use a compact Ayu Dark popover with Inbox, Activity and Settings, inline commits and batch controls.
 - Add right-aligned switches for commit IDs, automatic opening and optional launch at login. Move Quit to the sidebar.

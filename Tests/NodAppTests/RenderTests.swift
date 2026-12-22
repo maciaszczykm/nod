@@ -244,6 +244,25 @@ struct RenderTests {
     #expect(contains(waiting, 0x262C37, x: 70..<140))
   }
 
+  @Test func singleRequestHasEvenPadding() throws {
+    for count in [1, 3] {
+      let model = AppModel(demo: false, defaults: nil)
+      let commits = (0..<count).map { Commit(id: String(format: "%040x", $0 + 1), subject: "Update entry \($0)") }
+      let request = PushRequest(repository: "example/garden", branch: "main", head: commits[0].id)
+      let review = Review(request: request, account: "example", base: nil, commits: commits)
+      try #require(model.enqueuePrepared(review, ticketID: UUID()))
+      let image = NSBitmapImageRep(cgImage: try #require(ImageRenderer(content: NodPopover(model: model)).cgImage))
+      // Look for text between the outline and the footer rule.
+      let end = image.pixelsHigh - 58
+      let rows = (1..<end).filter { y in
+        (66..<580).contains { (image.colorAt(x: $0, y: y)?.brightnessComponent ?? 0) > 0.4 }
+      }
+      let top = try #require(rows.first) - 1
+      let bottom = end - (try #require(rows.last)) - 1
+      #expect(abs(top - bottom) <= 6, "Uneven padding with \(count) commits, \(top) above and \(bottom) below")
+    }
+  }
+
   @Test func largeRequestsLeaveRoomForOtherDestinations() throws {
     func height(_ count: Int) throws -> Int {
       let model = AppModel(demo: false, defaults: nil)
